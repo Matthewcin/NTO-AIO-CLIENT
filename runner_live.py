@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+import hashlib
 import inspect
+import json
 import os
 from pathlib import Path
 import threading
@@ -11,6 +14,7 @@ from typing import Any
 from rich.console import Group
 from rich.live import Live
 from rich.panel import Panel
+from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
@@ -35,6 +39,76 @@ def pick_default_file(config_dir: Path, cfg_dir: Path, filename: str) -> str:
     if shared.exists():
         return str(shared)
     return str(per_checker)
+
+
+def combo_fingerprint(lines: list[str]) -> str:
+    h = hashlib.sha256()
+    for ln in lines:
+        h.update(ln.encode("utf-8", errors="replace"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def load_checkpoint(state_path: Path) -> dict[str, Any] | None:
+    if not state_path.exists():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_checkpoint(state_path: Path, payload: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(state_path)
+
+
+def clear_checkpoint(state_path: Path) -> None:
+    try:
+        if state_path.exists():
+            state_path.unlink()
+    except Exception:
+        pass
+
+
+def ask_resume_runner(state: dict[str, Any]) -> str:
+    """Returns 'resume', 'keep', or 'new'."""
+    done = int(state.get("done", 0))
+    total = int(state.get("total", 0))
+    updated = str(state.get("updated_at") or "").strip()
+    suffix = f" ({done}/{total} done" + (f", {updated}" if updated else "") + ")"
+    message = f"Resume runner?{suffix}"
+
+    options = [
+        ("y", "Yes"),
+        ("s", "No, save for future check"),
+        ("n", "Create new runner"),
+    ]
+    try:
+        from prompt_toolkit.shortcuts import choice
+
+        picked = choice(message=message, options=options)
+        mapping = {"y": "resume", "s": "keep", "n": "new"}
+        return mapping.get(str(picked).lower(), "resume")
+    except Exception:
+        while True:
+            raw = (
+                Prompt.ask(
+                    f"{message} [y=Yes / s=No, save for future check / n=Create new runner]",
+                    default="y",
+                )
+                .strip()
+                .lower()
+            )
+            if raw in {"y", "yes", "resume"}:
+                return "resume"
+            if raw in {"s", "save", "keep", "no"}:
+                return "keep"
+            if raw in {"n", "new"}:
+                return "new"
 
 
 def _safe_log(safe_path: Path | None, msg: str, echo_stdout: bool = False) -> None:
@@ -115,6 +189,7 @@ def run_checker_live(
     debug_file: Path,
     timeout: int = 15,
     tocheck_file: Path | None = None,
+    checkpoint_file: Path | None = None,
 ) -> tuple[int, int]:
     total = len(lines)
     workers = max(1, int(threads))
@@ -128,19 +203,11 @@ def run_checker_live(
     debug_file.parent.mkdir(parents=True, exist_ok=True)
     resolved_tocheck = tocheck_file or (debug_file.parent / "tocheck.log")
     resolved_tocheck.parent.mkdir(parents=True, exist_ok=True)
+    resolved_ckpt = checkpoint_file or (debug_file.parent / "runner_state.json")
 
-    safe_mode = bool(debug or os.getenv("NTO_SAFE_MODE") == "1")
-    no_live = os.getenv("NTO_SAFE_NO_LIVE") == "1"
-    safe_log_path = debug_file.parent / "safe_exec.log" if safe_mode else None
-
-    _safe_log(
-        safe_log_path,
-        f"START slug={slug} total={total} workers={workers} proxies={len(proxies)} "
-        f"tls={tls_active} debug={debug} no_live={no_live} check_fn={getattr(check_fn, '__name__', repr(check_fn))}",
-        echo_stdout=no_live,
-    )
-
-    counts = {
+    combo_hash = combo_fingerprint(lines)
+    completed_indices: set[int] = set()
+    initial_counts = {
         "done": 0,
         "hits": 0,
         "custom": 0,
@@ -148,6 +215,48 @@ def run_checker_live(
         "ban": 0,
         "tocheck": 0,
         "errors": 0,
+    }
+
+    existing_ckpt = load_checkpoint(resolved_ckpt)
+    if (
+        existing_ckpt
+        and existing_ckpt.get("slug") == slug
+        and existing_ckpt.get("combo_hash") == combo_hash
+        and int(existing_ckpt.get("total", -1)) == total
+        and int(existing_ckpt.get("done", 0)) < total
+    ):
+        decision = ask_resume_runner(existing_ckpt)
+        if decision == "keep":
+            console.print("[warn]Checkpoint kept for future check.[/warn]")
+            return int(existing_ckpt.get("hits", 0)), int(existing_ckpt.get("custom", 0))
+        if decision == "new":
+            clear_checkpoint(resolved_ckpt)
+            for out_path in (hits_file, custom_file, resolved_tocheck):
+                try:
+                    out_path.write_text("", encoding="utf-8")
+                except Exception:
+                    pass
+        else:
+            raw_done = existing_ckpt.get("completed_indices") or []
+            completed_indices = {int(i) for i in raw_done if isinstance(i, int) and 0 <= i < total}
+            saved_counts = existing_ckpt.get("counts") if isinstance(existing_ckpt.get("counts"), dict) else {}
+            for k in initial_counts:
+                initial_counts[k] = int(saved_counts.get(k, existing_ckpt.get(k, 0)))
+            initial_counts["done"] = max(initial_counts["done"], len(completed_indices))
+
+    safe_mode = bool(debug or os.getenv("NTO_SAFE_MODE") == "1")
+    no_live = os.getenv("NTO_SAFE_NO_LIVE") == "1"
+    safe_log_path = debug_file.parent / "safe_exec.log" if safe_mode else None
+
+    _safe_log(
+        safe_log_path,
+        f"START slug={slug} total={total} resumed={len(completed_indices)} workers={workers} "
+        f"proxies={len(proxies)} tls={tls_active} debug={debug} no_live={no_live}",
+        echo_stdout=no_live,
+    )
+
+    counts = {
+        **initial_counts,
         "active": 0,
         "submitted": 0,
     }
@@ -156,12 +265,35 @@ def run_checker_live(
     proxy_enabled = len(proxies) > 0
     cancel_ev = threading.Event()
     interrupted = False
+    last_ckpt_ts = 0.0
 
     def append_line(path: Path, text: str) -> None:
         with io_lock:
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(text)
                 fh.flush()
+
+    def write_checkpoint_locked(force: bool = False) -> None:
+        nonlocal last_ckpt_ts
+        now = time.monotonic()
+        if not force and (now - last_ckpt_ts) < 2.0:
+            return
+        last_ckpt_ts = now
+        payload = {
+            "slug": slug,
+            "combo_hash": combo_hash,
+            "total": total,
+            "done": counts["done"],
+            "hits": counts["hits"],
+            "custom": counts["custom"],
+            "counts": {k: counts[k] for k in initial_counts},
+            "completed_indices": sorted(completed_indices),
+            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        }
+        try:
+            save_checkpoint(resolved_ckpt, payload)
+        except Exception:
+            pass
 
     def make_trace_cb(idx: int, line: str):
         if not safe_mode:
@@ -203,9 +335,7 @@ def run_checker_live(
         pct = (done / total) if total > 0 else 1.0
         pct_str = f" {pct * 100:5.1f}%"
 
-        # Espacio reservado para bordes del Panel + etiquetas laterales
         bar_w = max(12, term_w - len(meta_txt) - len(eta_str) - len(pct_str) - 10)
-
         done_cells = min(bar_w, int(round(pct * bar_w)))
         proj_items = min(remaining, int(round(cpm))) if cpm > 0 else 0
         proj_pct = (proj_items / total) if total > 0 else 0.0
@@ -213,7 +343,6 @@ def run_checker_live(
         rem_cells = max(0, bar_w - done_cells - proj_cells)
 
         bar = Text()
-        bar.append("[" if False else "")
         if done_cells > 0:
             bar.append("█" * done_cells, style="bold cyan")
         if proj_cells > 0:
@@ -315,7 +444,6 @@ def run_checker_live(
         if cancel_ev.is_set():
             return
         t0 = time.monotonic()
-        _safe_log(safe_log_path, f"idx={idx} step=enter_worker", echo_stdout=no_live)
         proxy = proxies[idx % len(proxies)] if proxy_enabled else None
         ctx = _build_context(
             ctx_cls=ctx_cls,
@@ -325,7 +453,6 @@ def run_checker_live(
             timeout=timeout,
             trace_cb=make_trace_cb(idx, line),
         )
-        _safe_log(safe_log_path, f"idx={idx} step=build_ctx_done proxy={bool(proxy)}", echo_stdout=no_live)
 
         with lock:
             counts["active"] += 1
@@ -334,9 +461,7 @@ def run_checker_live(
         norm = "error"
         detail = ""
         try:
-            _safe_log(safe_log_path, f"idx={idx} step=call_check_one", echo_stdout=no_live)
             result = check_fn(line, ctx)
-            _safe_log(safe_log_path, f"idx={idx} step=after_check_one dt={time.monotonic()-t0:.2f}s", echo_stdout=no_live)
             if isinstance(result, (tuple, list)) and len(result) >= 2:
                 status, detail = result[0], str(result[1])
             else:
@@ -345,7 +470,6 @@ def run_checker_live(
         except Exception as exc:
             norm = "error"
             detail = f"{type(exc).__name__}: {exc}"
-            _safe_log(safe_log_path, f"idx={idx} step=exception {detail}", echo_stdout=no_live)
         finally:
             with lock:
                 counts["active"] = max(0, counts["active"] - 1)
@@ -372,6 +496,7 @@ def run_checker_live(
             append_line(debug_file, f"[{final_norm}] {line} -> {detail}\n")
 
         with lock:
+            completed_indices.add(idx)
             counts["done"] += 1
             if is_hit:
                 counts["hits"] += 1
@@ -386,49 +511,23 @@ def run_checker_live(
                     counts["errors"] += 1
                 counts["fail"] += 1
             push_event(final_norm, line, detail)
-            done_now = counts["done"]
-            cpm_now = (done_now / max(time.monotonic() - start_ts, 0.001)) * 60.0
-
-        _safe_log(
-            safe_log_path,
-            f"idx={idx} step=exit_worker norm={final_norm} done={done_now}/{total} cpm={cpm_now:.1f}",
-            echo_stdout=no_live,
-        )
+            write_checkpoint_locked(force=False)
 
     stop_ev = threading.Event()
 
     def ticker(live_obj: Live | None) -> None:
-        last_hb = time.monotonic()
         while not stop_ev.wait(0.25):
             refresh_ui(live_obj, force=False)
-            now = time.monotonic()
-            if safe_mode and (now - last_hb) >= 3.0:
-                last_hb = now
-                with lock:
-                    done_now = counts["done"]
-                    sub_now = counts["submitted"]
-                    act_now = counts["active"]
-                    err_now = counts["errors"]
-                    oldest = None
-                    if in_flight_meta:
-                        oldest_idx, (t_start, _) = min(in_flight_meta.items(), key=lambda kv: kv[1][0])
-                        oldest = f"oldest_idx={oldest_idx}({now - t_start:.1f}s)"
-                cpm_now = (done_now / max(now - start_ts, 0.001)) * 60.0
-                _safe_log(
-                    safe_log_path,
-                    f"HEARTBEAT submitted={sub_now} done={done_now}/{total} active={act_now} "
-                    f"errors={err_now} cpm={cpm_now:.1f} {oldest or ''}",
-                    echo_stdout=no_live,
-                )
 
     max_inflight = max(workers * 4, workers)
+    pending_lines = [(i, ln) for i, ln in enumerate(lines) if i not in completed_indices]
 
     def run_pool(live_obj: Live | None) -> bool:
         pool = ThreadPoolExecutor(max_workers=workers)
         pending: set[Future[Any]] = set()
         was_interrupted = False
         try:
-            line_iter = enumerate(lines)
+            line_iter = iter(pending_lines)
 
             for _ in range(max_inflight):
                 try:
@@ -437,7 +536,6 @@ def run_checker_live(
                     break
                 with lock:
                     counts["submitted"] += 1
-                _safe_log(safe_log_path, f"submit idx={idx}", echo_stdout=no_live)
                 pending.add(pool.submit(worker, idx, ln))
 
             while pending:
@@ -456,12 +554,10 @@ def run_checker_live(
                         break
                     with lock:
                         counts["submitted"] += 1
-                    _safe_log(safe_log_path, f"submit idx={idx}", echo_stdout=no_live)
                     pending.add(pool.submit(worker, idx, ln))
         except KeyboardInterrupt:
             was_interrupted = True
             cancel_ev.set()
-            _safe_log(safe_log_path, "INTERRUPT received; cancelling pending tasks", echo_stdout=no_live)
             for fut in pending:
                 fut.cancel()
             refresh_ui(live_obj, force=True)
@@ -470,6 +566,8 @@ def run_checker_live(
                 pool.shutdown(wait=False, cancel_futures=True)
             except TypeError:
                 pool.shutdown(wait=False)
+            with lock:
+                write_checkpoint_locked(force=True)
         return was_interrupted
 
     if no_live:
@@ -493,11 +591,16 @@ def run_checker_live(
 
     with lock:
         hits_out, custom_out, done_out = counts["hits"], counts["custom"], counts["done"]
+        if not interrupted and done_out >= total:
+            clear_checkpoint(resolved_ckpt)
+        else:
+            write_checkpoint_locked(force=True)
+
     _safe_log(
         safe_log_path,
         f"END interrupted={interrupted} done={done_out}/{total} hits={hits_out} custom={custom_out}",
         echo_stdout=no_live,
     )
     if interrupted:
-        console.print(f"[warn]Stopped by user (Ctrl+C). Checked {done_out}/{total}.[/warn]")
+        console.print(f"[warn]Stopped by user (Ctrl+C). Checked {done_out}/{total}. Saved for future check.[/warn]")
     return hits_out, custom_out

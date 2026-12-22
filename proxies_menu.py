@@ -20,6 +20,13 @@ def ensure_file(path: Path) -> Path:
     return path
 
 
+def save_proxies_global(proxies_file: Path, proxies: list[str]) -> Path:
+    proxies_file.parent.mkdir(parents=True, exist_ok=True)
+    cleaned = [p.strip() for p in proxies if p and p.strip()]
+    proxies_file.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
+    return proxies_file
+
+
 def _normalize_proxy_url(raw: str) -> str:
     line = raw.strip()
     if "://" in line:
@@ -80,38 +87,87 @@ def inspect_proxies(raw_list: list[str], workers: int = 16) -> list[dict]:
     return results
 
 
-def handle_proxies_menu(current_proxies: list[str], last_path: str) -> tuple[list[str], str]:
-    path_input = clean_path_input(Prompt.ask("Proxies file", default=last_path), last_path)
-    p_path = ensure_file(Path(path_input))
-    raw_list = [ln.strip() for ln in p_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    if not raw_list:
-        console.print(f"[warn]Created/empty file:[/warn] {p_path}")
+def _read_proxy_lines(path: Path) -> list[str]:
+    return [
+        ln.strip()
+        for ln in path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+
+
+def handle_proxies_menu(
+    current_proxies: list[str],
+    last_path: str,
+    global_proxies_file: Path | None = None,
+) -> tuple[list[str], str]:
+    default_path = str(Path(last_path)) if last_path else "configs/proxies.txt"
+
+    while True:
+        raw_answer = Prompt.ask("Proxies file", default=default_path)
+        used_default = raw_answer.strip() == ""
+        path_input = clean_path_input(raw_answer, default_path)
+        p_path = Path(path_input)
+        existed_before = p_path.exists()
+        ensure_file(p_path)
+
+        raw_list = _read_proxy_lines(p_path)
+        if not raw_list:
+            if not existed_before:
+                console.print(f"[warn]Created empty file:[/warn] {p_path}")
+            else:
+                console.print(f"[warn]File is empty:[/warn] {p_path}")
+            console.print(
+                "[info]Add proxies inside that file or drag & drop a .txt file here (or type 'q' to cancel).[/info]"
+            )
+            retry = Prompt.ask("Drag a .txt file, press Enter to retry, or 'q' to cancel", default="").strip()
+            if retry.lower() in {"q", "quit", "cancel"}:
+                return current_proxies, str(p_path)
+            if retry:
+                default_path = clean_path_input(retry, default_path)
+                used_default = False
+            continue
+
+        if used_default:
+            alive = check_proxies(raw_list)
+            loaded = alive if alive else raw_list
+            save_proxies_global(p_path, loaded)
+            if global_proxies_file is not None and global_proxies_file.resolve() != p_path.resolve():
+                save_proxies_global(global_proxies_file, loaded)
+            console.print(f"[ok]Loaded {len(loaded)} proxies directly from {p_path.name}[/ok]")
+            pause()
+            return loaded, str(p_path)
+
+        mode = Prompt.ask(
+            "[bold]Mode[/bold] [muted](l=load, c=check)[/muted]",
+            default="c",
+            show_default=False,
+        ).strip().lower()
+
+        if mode == "l":
+            alive = check_proxies(raw_list)
+            loaded = alive if alive else raw_list
+            save_proxies_global(p_path, loaded)
+            if global_proxies_file is not None and global_proxies_file.resolve() != p_path.resolve():
+                save_proxies_global(global_proxies_file, loaded)
+            console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name}[/ok]")
+            pause()
+            return loaded, str(p_path)
+
+        with console.status("[info]Checking proxies (latency & geo)...[/info]"):
+            details = inspect_proxies(raw_list)
+
+        summary = Table(expand=True, header_style="bold cyan")
+        summary.add_column("Proxy")
+        summary.add_column("Latency", width=10)
+        summary.add_column("Location", width=22)
+        for row in details[:25]:
+            summary.add_row(row["raw"], f"{row['ms']} ms", row["geo"])
+        console.print(summary)
+        console.print(f"[ok]Alive: {len(details)}/{len(raw_list)}[/ok]")
         pause()
-        return current_proxies, str(p_path)
 
-    mode = Prompt.ask(
-        "[bold]Mode[/bold] [muted](l=load, c=check)[/muted]",
-        default="c",
-        show_default=False,
-    ).strip().lower()
-
-    if mode == "l":
-        alive = check_proxies(raw_list)
-        loaded = alive if alive else raw_list
-        console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name}[/ok]")
-        pause()
-        return loaded, str(p_path)
-
-    with console.status("[info]Checking proxies (latency & geo)...[/info]"):
-        details = inspect_proxies(raw_list)
-
-    summary = Table(expand=True, header_style="bold cyan")
-    summary.add_column("Proxy")
-    summary.add_column("Latency", width=10)
-    summary.add_column("Location", width=22)
-    for row in details[:25]:
-        summary.add_row(row["raw"], f"{row['ms']} ms", row["geo"])
-    console.print(summary)
-    console.print(f"[ok]Alive: {len(details)}/{len(raw_list)}[/ok]")
-    pause()
-    return [row["raw"] for row in details], str(p_path)
+        alive_list = [row["raw"] for row in details]
+        save_proxies_global(p_path, alive_list)
+        if global_proxies_file is not None and global_proxies_file.resolve() != p_path.resolve():
+            save_proxies_global(global_proxies_file, alive_list)
+        return alive_list, str(p_path)

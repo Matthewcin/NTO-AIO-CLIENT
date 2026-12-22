@@ -7,11 +7,13 @@ from typing import Any
 
 from rich.prompt import Prompt
 
+_BODY_METHODS = {"POST", "PUT", "PATCH"}
+
 
 def ask_threads_or_svb(default_threads: int) -> tuple[int, bool]:
     while True:
         raw = Prompt.ask("Threads", default=str(default_threads)).strip()
-        if raw == "001":
+        if raw in {"001", "002"}:
             return 1, True
         if raw.isdigit():
             val = max(1, min(int(raw), 128))
@@ -58,8 +60,12 @@ class SvbDebuggerLog:
         recv_cookies: dict[str, str] | None = None,
         body: str | None = None,
     ) -> None:
-        lines = [f"Calling URL: {url}"]
-        if method.upper() == "POST" and post_data is not None:
+        http_method = (method or "GET").upper()
+        lines = [
+            f"Calling URL: {url}",
+            f"Method: {http_method}",
+        ]
+        if http_method in _BODY_METHODS and post_data is not None:
             lines.append(f"Post Data: {post_data}")
 
         lines.append("Sent Headers:")
