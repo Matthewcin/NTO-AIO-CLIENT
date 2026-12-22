@@ -1,0 +1,6 @@
+Flask
+prompt_toolkit
+pyfiglet
+requests
+rich
+tls-client

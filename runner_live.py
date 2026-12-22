@@ -1,0 +1,503 @@
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import inspect
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+from rich.console import Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from ui_views import console
+
+
+def prepare_checker_dirs(base_dir: Path, config_dir: Path, slug: str) -> tuple[Path, Path, Path]:
+    cfg = config_dir / slug
+    res = base_dir / "results" / slug
+    logs = base_dir / "logs" / slug
+    cfg.mkdir(parents=True, exist_ok=True)
+    res.mkdir(parents=True, exist_ok=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    return cfg, res, logs
+
+
+def pick_default_file(config_dir: Path, cfg_dir: Path, filename: str) -> str:
+    per_checker = cfg_dir / filename
+    if per_checker.exists():
+        return str(per_checker)
+    shared = config_dir / filename
+    if shared.exists():
+        return str(shared)
+    return str(per_checker)
+
+
+def _safe_log(safe_path: Path | None, msg: str, echo_stdout: bool = False) -> None:
+    if safe_path is None:
+        return
+    ts = time.strftime("%H:%M:%S")
+    line = f"[{ts}][T:{threading.get_ident()}] {msg}\n"
+    try:
+        safe_path.parent.mkdir(parents=True, exist_ok=True)
+        with safe_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+    except Exception:
+        pass
+    if echo_stdout:
+        print(line, end="", flush=True)
+
+
+def _build_context(
+    ctx_cls: Any,
+    proxy: str | None,
+    tls_active: bool,
+    debug: bool,
+    timeout: int,
+    trace_cb: Any,
+) -> Any:
+    if ctx_cls is None:
+        return None
+    try:
+        sig = inspect.signature(ctx_cls)
+        kwargs: dict[str, Any] = {}
+        params = sig.parameters
+        if "proxy" in params:
+            kwargs["proxy"] = proxy
+        if "tls_enabled" in params:
+            kwargs["tls_enabled"] = tls_active
+        if "debug" in params:
+            kwargs["debug"] = debug
+        if "timeout" in params:
+            kwargs["timeout"] = timeout
+        if "trace_cb" in params:
+            kwargs["trace_cb"] = trace_cb
+        ctx = ctx_cls(**kwargs)
+    except Exception:
+        try:
+            ctx = ctx_cls(proxy=proxy, tls_enabled=tls_active, debug=debug)
+        except TypeError:
+            ctx = ctx_cls()
+    if getattr(ctx, "trace_cb", None) is None and trace_cb is not None:
+        try:
+            setattr(ctx, "trace_cb", trace_cb)
+        except Exception:
+            pass
+    return ctx
+
+
+def _format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or seconds == float("inf"):
+        return "--:--"
+    mins, secs = divmod(int(seconds), 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours}h{mins:02d}m"
+    return f"{mins:02d}m{secs:02d}s"
+
+
+def run_checker_live(
+    slug: str,
+    lines: list[str],
+    proxies: list[str],
+    threads: int,
+    tls_active: bool,
+    debug: bool,
+    ctx_cls,
+    check_fn,
+    hits_file: Path,
+    custom_file: Path,
+    debug_file: Path,
+    timeout: int = 15,
+    tocheck_file: Path | None = None,
+) -> tuple[int, int]:
+    total = len(lines)
+    workers = max(1, int(threads))
+    lock = threading.Lock()
+    ui_lock = threading.Lock()
+    io_lock = threading.Lock()
+    start_ts = time.monotonic()
+
+    hits_file.parent.mkdir(parents=True, exist_ok=True)
+    custom_file.parent.mkdir(parents=True, exist_ok=True)
+    debug_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_tocheck = tocheck_file or (debug_file.parent / "tocheck.log")
+    resolved_tocheck.parent.mkdir(parents=True, exist_ok=True)
+
+    safe_mode = bool(debug or os.getenv("NTO_SAFE_MODE") == "1")
+    no_live = os.getenv("NTO_SAFE_NO_LIVE") == "1"
+    safe_log_path = debug_file.parent / "safe_exec.log" if safe_mode else None
+
+    _safe_log(
+        safe_log_path,
+        f"START slug={slug} total={total} workers={workers} proxies={len(proxies)} "
+        f"tls={tls_active} debug={debug} no_live={no_live} check_fn={getattr(check_fn, '__name__', repr(check_fn))}",
+        echo_stdout=no_live,
+    )
+
+    counts = {
+        "done": 0,
+        "hits": 0,
+        "custom": 0,
+        "fail": 0,
+        "ban": 0,
+        "tocheck": 0,
+        "errors": 0,
+        "active": 0,
+        "submitted": 0,
+    }
+    in_flight_meta: dict[int, tuple[float, str]] = {}
+    events: list[tuple[str, str, str]] = []
+    proxy_enabled = len(proxies) > 0
+    cancel_ev = threading.Event()
+    interrupted = False
+
+    def append_line(path: Path, text: str) -> None:
+        with io_lock:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+
+    def make_trace_cb(idx: int, line: str):
+        if not safe_mode:
+            return None
+
+        def _trace(event: dict[str, Any]) -> None:
+            if not isinstance(event, dict):
+                return
+            kind = event.get("kind", "ev")
+            if kind == "http":
+                msg = (
+                    f"idx={idx} trace:http {event.get('method')} {event.get('url')} "
+                    f"-> {event.get('status_code')}"
+                )
+            elif kind == "block":
+                msg = f"idx={idx} trace:block {event.get('name')}"
+            elif kind == "parsed":
+                msg = f"idx={idx} trace:parsed {event.get('name')}={event.get('value')}"
+            else:
+                return
+            _safe_log(safe_log_path, msg, echo_stdout=no_live)
+            if debug:
+                append_line(debug_file, f"[{time.strftime('%H:%M:%S')}] {line} | {msg}\n")
+
+        return _trace
+
+    def push_event(status: str, line: str, detail: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        short_detail = str(detail or "").strip().replace("\n", " ")[:70]
+        events.append((ts, status, f"{line} | {short_detail}" if short_detail else line))
+        del events[:-7]
+
+    def build_progress_bar(done: int, cpm: float, active: int, errors: int) -> Text:
+        term_w = max(48, int(getattr(console, "width", 80) or 80))
+        meta_txt = f"Active: {active} • Err: {errors} • ETA: "
+        remaining = max(0, total - done)
+        eta_sec = (remaining / (cpm / 60.0)) if (cpm > 0.05 and remaining > 0) else (0.0 if remaining == 0 else None)
+        eta_str = _format_eta(eta_sec)
+        pct = (done / total) if total > 0 else 1.0
+        pct_str = f" {pct * 100:5.1f}%"
+
+        # Espacio reservado para bordes del Panel + etiquetas laterales
+        bar_w = max(12, term_w - len(meta_txt) - len(eta_str) - len(pct_str) - 10)
+
+        done_cells = min(bar_w, int(round(pct * bar_w)))
+        proj_items = min(remaining, int(round(cpm))) if cpm > 0 else 0
+        proj_pct = (proj_items / total) if total > 0 else 0.0
+        proj_cells = min(bar_w - done_cells, int(round(proj_pct * bar_w)))
+        rem_cells = max(0, bar_w - done_cells - proj_cells)
+
+        bar = Text()
+        bar.append("[" if False else "")
+        if done_cells > 0:
+            bar.append("█" * done_cells, style="bold cyan")
+        if proj_cells > 0:
+            bar.append("█" * proj_cells, style="grey37")
+        if rem_cells > 0:
+            bar.append("─" * rem_cells, style="grey19")
+        bar.append(f"{pct_str}  ", style="bold white")
+        bar.append(meta_txt, style="dim")
+        bar.append(eta_str, style="bold cyan")
+        return bar
+
+    def build_view() -> Panel:
+        with lock:
+            elapsed = max(time.monotonic() - start_ts, 0.001)
+            cpm = (counts["done"] / elapsed) * 60.0
+            done = counts["done"]
+            hits = counts["hits"]
+            custom = counts["custom"]
+            fail = counts["fail"]
+            ban = counts["ban"]
+            tocheck = counts["tocheck"]
+            errors = counts["errors"]
+            active = counts["active"]
+            ev_copy = list(events)
+
+        pct_int = int((done / total) * 100) if total else 100
+
+        stats_tbl = Table(expand=True, show_header=True, header_style="bold cyan")
+        stats_tbl.add_column("HITS", justify="center", style="bold green")
+        stats_tbl.add_column("CUSTOM", justify="center", style="bold #ffaf5f")
+        stats_tbl.add_column("FAIL", justify="center", style="bold #ff6b6b")
+        stats_tbl.add_column("BAN", justify="center", style="bold #d787ff")
+        stats_tbl.add_column("TOCHECK", justify="center", style="bold yellow")
+        stats_tbl.add_column("CPM", justify="center", style="bold cyan")
+        stats_tbl.add_column("PROXY", justify="center")
+        stats_tbl.add_column("THREADS", justify="center", style="bold white")
+        stats_tbl.add_column("PROGRESS", justify="center", style="bold white")
+
+        stats_tbl.add_row(
+            str(hits),
+            str(custom),
+            str(fail),
+            str(ban),
+            str(tocheck),
+            f"{cpm:.1f}",
+            "[bold green]ON[/bold green]" if proxy_enabled else "[dim]OFF[/dim]",
+            str(workers),
+            f"{done}/{total} ({pct_int}%)",
+        )
+
+        ev_lines = []
+        for ts, st, msg in ev_copy:
+            if st == "hit":
+                ev_lines.append(Text.from_markup(f"[dim][{ts}][/dim] [bold green][HIT][/bold green] {msg}"))
+            elif st == "custom":
+                ev_lines.append(Text.from_markup(f"[dim][{ts}][/dim] [bold #ffaf5f][CUSTOM][/bold #ffaf5f] {msg}"))
+            elif st == "ban":
+                ev_lines.append(Text.from_markup(f"[dim][{ts}][/dim] [bold #d787ff][BAN][/bold #d787ff] {msg}"))
+            elif st == "tocheck":
+                ev_lines.append(Text.from_markup(f"[dim][{ts}][/dim] [bold yellow][TOCHECK][/bold yellow] {msg}"))
+            else:
+                ev_lines.append(Text.from_markup(f"[dim][{ts}][/dim] [bold #ff6b6b][{st.upper()}][/bold #ff6b6b] {msg}"))
+
+        if not ev_lines:
+            ev_lines.append(Text("Stopping..." if cancel_ev.is_set() else "Waiting for results...", style="dim"))
+
+        progress_row = build_progress_bar(done, cpm, active, errors)
+        legend = Text.from_markup(
+            "[bold cyan]■[/bold cyan] Done   [grey37]■[/grey37] ~1m Est.   "
+            f"[dim]TLS: {'ON' if tls_active else 'OFF'}[/dim]"
+            + ("   [bold yellow]STOPPING (Ctrl+C)[/bold yellow]" if cancel_ev.is_set() else "")
+        )
+        body = Group(
+            stats_tbl,
+            Text(""),
+            Text("Recent account reactions:", style="bold cyan"),
+            *ev_lines,
+            Text(""),
+            progress_row,
+            legend,
+        )
+        return Panel(body, title=f"[bold cyan]Running {slug}[/bold cyan]", border_style="bright_blue")
+
+    last_ui_ts = 0.0
+
+    def refresh_ui(live_obj: Live | None, force: bool = False) -> None:
+        nonlocal last_ui_ts
+        if live_obj is None:
+            return
+        with ui_lock:
+            now = time.monotonic()
+            if not force and (now - last_ui_ts) < 0.2:
+                return
+            view = build_view()
+            live_obj.update(view, refresh=True)
+            last_ui_ts = now
+
+    def worker(idx: int, line: str) -> None:
+        if cancel_ev.is_set():
+            return
+        t0 = time.monotonic()
+        _safe_log(safe_log_path, f"idx={idx} step=enter_worker", echo_stdout=no_live)
+        proxy = proxies[idx % len(proxies)] if proxy_enabled else None
+        ctx = _build_context(
+            ctx_cls=ctx_cls,
+            proxy=proxy,
+            tls_active=tls_active,
+            debug=debug,
+            timeout=timeout,
+            trace_cb=make_trace_cb(idx, line),
+        )
+        _safe_log(safe_log_path, f"idx={idx} step=build_ctx_done proxy={bool(proxy)}", echo_stdout=no_live)
+
+        with lock:
+            counts["active"] += 1
+            in_flight_meta[idx] = (t0, line)
+
+        norm = "error"
+        detail = ""
+        try:
+            _safe_log(safe_log_path, f"idx={idx} step=call_check_one", echo_stdout=no_live)
+            result = check_fn(line, ctx)
+            _safe_log(safe_log_path, f"idx={idx} step=after_check_one dt={time.monotonic()-t0:.2f}s", echo_stdout=no_live)
+            if isinstance(result, (tuple, list)) and len(result) >= 2:
+                status, detail = result[0], str(result[1])
+            else:
+                status, detail = "error", f"invalid_return:{result!r}"
+            norm = str(status).lower()
+        except Exception as exc:
+            norm = "error"
+            detail = f"{type(exc).__name__}: {exc}"
+            _safe_log(safe_log_path, f"idx={idx} step=exception {detail}", echo_stdout=no_live)
+        finally:
+            with lock:
+                counts["active"] = max(0, counts["active"] - 1)
+                in_flight_meta.pop(idx, None)
+
+        if cancel_ev.is_set():
+            return
+
+        is_hit = norm in {"hit", "success"}
+        is_custom = norm == "custom"
+        is_ban = norm == "ban"
+        is_tocheck = norm == "tocheck"
+        is_error = norm == "error"
+        final_norm = "hit" if is_hit else norm
+
+        if is_hit:
+            append_line(hits_file, f"{line} | {detail}\n")
+        elif is_custom:
+            append_line(custom_file, f"{line} | {detail}\n")
+        elif is_tocheck:
+            append_line(resolved_tocheck, f"[{time.strftime('%H:%M:%S')}] {line} | {detail}\n")
+
+        if debug:
+            append_line(debug_file, f"[{final_norm}] {line} -> {detail}\n")
+
+        with lock:
+            counts["done"] += 1
+            if is_hit:
+                counts["hits"] += 1
+            elif is_custom:
+                counts["custom"] += 1
+            elif is_ban:
+                counts["ban"] += 1
+            elif is_tocheck:
+                counts["tocheck"] += 1
+            else:
+                if is_error:
+                    counts["errors"] += 1
+                counts["fail"] += 1
+            push_event(final_norm, line, detail)
+            done_now = counts["done"]
+            cpm_now = (done_now / max(time.monotonic() - start_ts, 0.001)) * 60.0
+
+        _safe_log(
+            safe_log_path,
+            f"idx={idx} step=exit_worker norm={final_norm} done={done_now}/{total} cpm={cpm_now:.1f}",
+            echo_stdout=no_live,
+        )
+
+    stop_ev = threading.Event()
+
+    def ticker(live_obj: Live | None) -> None:
+        last_hb = time.monotonic()
+        while not stop_ev.wait(0.25):
+            refresh_ui(live_obj, force=False)
+            now = time.monotonic()
+            if safe_mode and (now - last_hb) >= 3.0:
+                last_hb = now
+                with lock:
+                    done_now = counts["done"]
+                    sub_now = counts["submitted"]
+                    act_now = counts["active"]
+                    err_now = counts["errors"]
+                    oldest = None
+                    if in_flight_meta:
+                        oldest_idx, (t_start, _) = min(in_flight_meta.items(), key=lambda kv: kv[1][0])
+                        oldest = f"oldest_idx={oldest_idx}({now - t_start:.1f}s)"
+                cpm_now = (done_now / max(now - start_ts, 0.001)) * 60.0
+                _safe_log(
+                    safe_log_path,
+                    f"HEARTBEAT submitted={sub_now} done={done_now}/{total} active={act_now} "
+                    f"errors={err_now} cpm={cpm_now:.1f} {oldest or ''}",
+                    echo_stdout=no_live,
+                )
+
+    max_inflight = max(workers * 4, workers)
+
+    def run_pool(live_obj: Live | None) -> bool:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        pending: set[Future[Any]] = set()
+        was_interrupted = False
+        try:
+            line_iter = enumerate(lines)
+
+            for _ in range(max_inflight):
+                try:
+                    idx, ln = next(line_iter)
+                except StopIteration:
+                    break
+                with lock:
+                    counts["submitted"] += 1
+                _safe_log(safe_log_path, f"submit idx={idx}", echo_stdout=no_live)
+                pending.add(pool.submit(worker, idx, ln))
+
+            while pending:
+                done_set, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done_set:
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+                refresh_ui(live_obj, force=False)
+
+                while len(pending) < max_inflight:
+                    try:
+                        idx, ln = next(line_iter)
+                    except StopIteration:
+                        break
+                    with lock:
+                        counts["submitted"] += 1
+                    _safe_log(safe_log_path, f"submit idx={idx}", echo_stdout=no_live)
+                    pending.add(pool.submit(worker, idx, ln))
+        except KeyboardInterrupt:
+            was_interrupted = True
+            cancel_ev.set()
+            _safe_log(safe_log_path, "INTERRUPT received; cancelling pending tasks", echo_stdout=no_live)
+            for fut in pending:
+                fut.cancel()
+            refresh_ui(live_obj, force=True)
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
+        return was_interrupted
+
+    if no_live:
+        t = threading.Thread(target=ticker, args=(None,), daemon=True)
+        t.start()
+        try:
+            interrupted = run_pool(None)
+        finally:
+            stop_ev.set()
+            t.join(timeout=1.0)
+    else:
+        with Live(build_view(), console=console, refresh_per_second=4, auto_refresh=True) as live:
+            t = threading.Thread(target=ticker, args=(live,), daemon=True)
+            t.start()
+            try:
+                interrupted = run_pool(live)
+            finally:
+                stop_ev.set()
+                t.join(timeout=1.0)
+                refresh_ui(live, force=True)
+
+    with lock:
+        hits_out, custom_out, done_out = counts["hits"], counts["custom"], counts["done"]
+    _safe_log(
+        safe_log_path,
+        f"END interrupted={interrupted} done={done_out}/{total} hits={hits_out} custom={custom_out}",
+        echo_stdout=no_live,
+    )
+    if interrupted:
+        console.print(f"[warn]Stopped by user (Ctrl+C). Checked {done_out}/{total}.[/warn]")
+    return hits_out, custom_out
