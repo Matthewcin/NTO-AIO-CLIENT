@@ -25,31 +25,60 @@ jobs:
       - name: Verify required files
         shell: pwsh
         run: |
-          foreach ($f in @("aio_ui.py", "TLS.py", "Corona.ico", "AIO_NTO.spec")) {
+          foreach ($f in @("aio_ui.py", "TLS.py", "Corona.ico")) {
             if (-not (Test-Path $f)) {
               Write-Error "Missing required file: $f"
               exit 1
             }
           }
 
-      - name: Build Windows EXE with PyInstaller
+      - name: Build Windows EXE (all-in-one CLI)
         shell: pwsh
         run: |
-          pyinstaller --clean --noconfirm AIO_NTO.spec
+          pyinstaller --onefile --clean --noconfirm `
+            --name "VirusNTO - All In One Checker" `
+            --icon ".\Corona.ico" `
+            --collect-all tls_client `
+            --collect-all pyfiglet `
+            --collect-all prompt_toolkit `
+            --collect-all flask `
+            --collect-data rich `
+            --collect-data certifi `
+            --add-data "TLS.py;." `
+            --hidden-import TLS `
+            --hidden-import werkzeug `
+            --hidden-import requests `
+            --hidden-import certifi `
+            --hidden-import combolist_menu `
+            --hidden-import settings_store `
+            --hidden-import ui_views `
+            --hidden-import tls_manager `
+            --hidden-import runner_live `
+            --hidden-import proxies_menu `
+            --hidden-import proxy_checker `
+            --hidden-import remote_loader `
+            --hidden-import notices_store `
+            --hidden-import svb_logger `
+            aio_ui.py
 
-      - name: Stage release folder
+      - name: Stage release ZIP
         shell: pwsh
         run: |
+          $exe = Get-ChildItem "dist\*.exe" | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "No EXE found in dist/"
+            exit 1
+          }
           New-Item -ItemType Directory -Force -Path "release_win" | Out-Null
-          Copy-Item "dist\AIO_NTO.exe" "release_win\VirusNTO - All In One Checker.exe" -Force
-          Copy-Item "TLS.py" "release_win\TLS.py" -Force
+          Copy-Item $exe.FullName "release_win\" -Force
+          Copy-Item "TLS.py" "release_win\" -Force
           Compress-Archive -Path "release_win\*" -DestinationPath "dist\VirusAIO-Windows.zip" -Force
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
           name: VirusAIO-Windows-EXE
-          path: dist\AIO_NTO.exe
+          path: dist\VirusNTO - All In One Checker.exe
 
       - name: Upload ZIP artifact
         uses: actions/upload-artifact@v4
