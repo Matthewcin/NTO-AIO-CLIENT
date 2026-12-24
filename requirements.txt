@@ -1,6 +1,7 @@
-Flask
-prompt_toolkit
-pyfiglet
 requests
-rich
+flask
 tls-client
+rich
+pyfiglet
+prompt_toolkit
+certifi
