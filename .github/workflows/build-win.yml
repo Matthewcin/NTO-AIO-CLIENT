@@ -1,0 +1,58 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Verify required files
+        shell: pwsh
+        run: |
+          foreach ($f in @("aio_ui.py", "TLS.py", "Corona.ico", "AIO_NTO.spec")) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Missing required file: $f"
+              exit 1
+            }
+          }
+
+      - name: Build Windows EXE with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm AIO_NTO.spec
+
+      - name: Stage release folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release_win" | Out-Null
+          Copy-Item "dist\AIO_NTO.exe" "release_win\VirusNTO - All In One Checker.exe" -Force
+          Copy-Item "TLS.py" "release_win\TLS.py" -Force
+          Compress-Archive -Path "release_win\*" -DestinationPath "dist\VirusAIO-Windows.zip" -Force
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirusAIO-Windows-EXE
+          path: dist\AIO_NTO.exe
+
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirusAIO-Windows-ZIP
+          path: dist\VirusAIO-Windows.zip
