@@ -5,7 +5,7 @@ from pathlib import Path
 import urllib.error
 import urllib.request
 
-from remote_loader import RemoteCheckerItem
+from remote_loader import RemoteCheckerItem, _build_ssl_context
 from ui_views import console
 
 
@@ -105,8 +105,12 @@ def load_cache(cache_file: Path, base_url: str) -> tuple[list[dict], list[Remote
 def fetch_warnings(base_url: str, timeout: float = 25.0) -> list[dict]:
     url = f"{base_url.rstrip('/')}/warnings.json"
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_build_ssl_context()),
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:

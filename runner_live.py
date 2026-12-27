@@ -20,6 +20,17 @@ from rich.text import Text
 
 from ui_views import console
 
+REFRESH_INTERVAL_SECONDS = 30.0
+
+
+def _clear_screen() -> None:
+    try:
+        console.clear()
+    except Exception:
+        pass
+    if os.name == "nt":
+        os.system("cls")
+
 
 def prepare_checker_dirs(base_dir: Path, config_dir: Path, slug: str) -> tuple[Path, Path, Path]:
     cfg = config_dir / slug
@@ -175,6 +186,13 @@ def _format_eta(seconds: float | None) -> str:
     return f"{mins:02d}m{secs:02d}s"
 
 
+def _is_tls_gateway_conn_error(detail: str) -> bool:
+    low = (detail or "").lower()
+    return ("127.0.0.1:8082" in low or "port=8082" in low) and (
+        "connectionerror" in low or "max retries exceeded" in low or "connection refused" in low
+    )
+
+
 def run_checker_live(
     slug: str,
     lines: list[str],
@@ -196,14 +214,18 @@ def run_checker_live(
     lock = threading.Lock()
     ui_lock = threading.Lock()
     io_lock = threading.Lock()
+    recovery_lock = threading.Lock()
     start_ts = time.monotonic()
 
+    hits_file = Path(hits_file)
+    custom_file = Path(custom_file)
+    debug_file = Path(debug_file)
     hits_file.parent.mkdir(parents=True, exist_ok=True)
     custom_file.parent.mkdir(parents=True, exist_ok=True)
     debug_file.parent.mkdir(parents=True, exist_ok=True)
-    resolved_tocheck = tocheck_file or (debug_file.parent / "tocheck.log")
+    resolved_tocheck = Path(tocheck_file) if tocheck_file is not None else (hits_file.parent / "tocheck.log")
     resolved_tocheck.parent.mkdir(parents=True, exist_ok=True)
-    resolved_ckpt = checkpoint_file or (debug_file.parent / "runner_state.json")
+    resolved_ckpt = Path(checkpoint_file) if checkpoint_file is not None else (debug_file.parent / "runner_state.json")
 
     combo_hash = combo_fingerprint(lines)
     completed_indices: set[int] = set()
@@ -248,6 +270,20 @@ def run_checker_live(
     no_live = os.getenv("NTO_SAFE_NO_LIVE") == "1"
     safe_log_path = debug_file.parent / "safe_exec.log" if safe_mode else None
 
+    tls_fallbacks_start = 0
+    recover_fn = None
+    get_fallbacks_fn = None
+    if tls_active:
+        try:
+            import tls_manager as _tls_mgr
+
+            recover_fn = getattr(_tls_mgr, "recover_tls_gateway", None)
+            get_fallbacks_fn = getattr(_tls_mgr, "get_tls_fallback_count", None)
+            if callable(get_fallbacks_fn):
+                tls_fallbacks_start = int(get_fallbacks_fn())
+        except Exception:
+            pass
+
     _safe_log(
         safe_log_path,
         f"START slug={slug} total={total} resumed={len(completed_indices)} workers={workers} "
@@ -266,9 +302,13 @@ def run_checker_live(
     cancel_ev = threading.Event()
     interrupted = False
     last_ckpt_ts = 0.0
+    consecutive_gw_errors = 0
+    last_gw_recover_ts = 0.0
+    tls_script_path = Path(os.getcwd()) / "TLS.py"
 
     def append_line(path: Path, text: str) -> None:
         with io_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(text)
                 fh.flush()
@@ -428,7 +468,7 @@ def run_checker_live(
 
     last_ui_ts = 0.0
 
-    def refresh_ui(live_obj: Live | None, force: bool = False) -> None:
+    def refresh_ui(live_obj: Live | None, force: bool = False, hard_refresh: bool = False) -> None:
         nonlocal last_ui_ts
         if live_obj is None:
             return
@@ -436,9 +476,31 @@ def run_checker_live(
             now = time.monotonic()
             if not force and (now - last_ui_ts) < 0.2:
                 return
+            if hard_refresh:
+                _clear_screen()
             view = build_view()
             live_obj.update(view, refresh=True)
             last_ui_ts = now
+
+    def maybe_recover_tls(detail: str) -> None:
+        nonlocal consecutive_gw_errors, last_gw_recover_ts
+        if not tls_active or not callable(recover_fn):
+            return
+        if not _is_tls_gateway_conn_error(detail):
+            with recovery_lock:
+                consecutive_gw_errors = 0
+            return
+        with recovery_lock:
+            consecutive_gw_errors += 1
+            now = time.monotonic()
+            if consecutive_gw_errors < 5 or (now - last_gw_recover_ts) < 4.0:
+                return
+            last_gw_recover_ts = now
+            consecutive_gw_errors = 0
+        try:
+            recover_fn(tls_script_path, None)
+        except Exception:
+            pass
 
     def worker(idx: int, line: str) -> None:
         if cancel_ev.is_set():
@@ -466,7 +528,7 @@ def run_checker_live(
                 status, detail = result[0], str(result[1])
             else:
                 status, detail = "error", f"invalid_return:{result!r}"
-            norm = str(status).lower()
+            norm = str(status).strip().lower()
         except Exception as exc:
             norm = "error"
             detail = f"{type(exc).__name__}: {exc}"
@@ -478,12 +540,14 @@ def run_checker_live(
         if cancel_ev.is_set():
             return
 
-        is_hit = norm in {"hit", "success"}
-        is_custom = norm == "custom"
-        is_ban = norm == "ban"
-        is_tocheck = norm == "tocheck"
-        is_error = norm == "error"
-        final_norm = "hit" if is_hit else norm
+        maybe_recover_tls(detail)
+
+        is_hit = norm in {"hit", "success", "valid", "good"}
+        is_custom = norm in {"custom", "free", "2fa", "mfa"}
+        is_ban = norm in {"ban", "banned", "blocked", "captcha", "ratelimit", "rate_limit"}
+        is_tocheck = norm in {"tocheck", "retry", "pending", "unknown"}
+        is_error = norm not in {"fail", "invalid", "bad"} and not (is_hit or is_custom or is_ban or is_tocheck)
+        final_norm = "hit" if is_hit else ("custom" if is_custom else norm)
 
         if is_hit:
             append_line(hits_file, f"{line} | {detail}\n")
@@ -516,8 +580,13 @@ def run_checker_live(
     stop_ev = threading.Event()
 
     def ticker(live_obj: Live | None) -> None:
+        last_hard_refresh = time.monotonic()
         while not stop_ev.wait(0.25):
-            refresh_ui(live_obj, force=False)
+            now = time.monotonic()
+            hard_refresh = (now - last_hard_refresh) >= REFRESH_INTERVAL_SECONDS
+            if hard_refresh:
+                last_hard_refresh = now
+            refresh_ui(live_obj, force=hard_refresh, hard_refresh=hard_refresh)
 
     max_inflight = max(workers * 4, workers)
     pending_lines = [(i, ln) for i, ln in enumerate(lines) if i not in completed_indices]
@@ -560,7 +629,7 @@ def run_checker_live(
             cancel_ev.set()
             for fut in pending:
                 fut.cancel()
-            refresh_ui(live_obj, force=True)
+            refresh_ui(live_obj, force=True, hard_refresh=True)
         finally:
             try:
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -579,7 +648,15 @@ def run_checker_live(
             stop_ev.set()
             t.join(timeout=1.0)
     else:
-        with Live(build_view(), console=console, refresh_per_second=4, auto_refresh=True) as live:
+        _clear_screen()
+        with Live(
+            build_view(),
+            console=console,
+            screen=True,
+            transient=False,
+            refresh_per_second=4,
+            auto_refresh=False,
+        ) as live:
             t = threading.Thread(target=ticker, args=(live,), daemon=True)
             t.start()
             try:
@@ -587,7 +664,8 @@ def run_checker_live(
             finally:
                 stop_ev.set()
                 t.join(timeout=1.0)
-                refresh_ui(live, force=True)
+                refresh_ui(live, force=True, hard_refresh=False)
+        _clear_screen()
 
     with lock:
         hits_out, custom_out, done_out = counts["hits"], counts["custom"], counts["done"]
@@ -596,11 +674,21 @@ def run_checker_live(
         else:
             write_checkpoint_locked(force=True)
 
+    tls_fallbacks_delta = 0
+    if tls_active and callable(get_fallbacks_fn):
+        try:
+            tls_fallbacks_delta = max(0, int(get_fallbacks_fn()) - tls_fallbacks_start)
+        except Exception:
+            tls_fallbacks_delta = 0
+
     _safe_log(
         safe_log_path,
-        f"END interrupted={interrupted} done={done_out}/{total} hits={hits_out} custom={custom_out}",
+        f"END interrupted={interrupted} done={done_out}/{total} hits={hits_out} "
+        f"custom={custom_out} tls_fallbacks={tls_fallbacks_delta}",
         echo_stdout=no_live,
     )
+    if tls_active:
+        console.print(f"[dim]TLS fallback/recovery count: {tls_fallbacks_delta}[/dim]")
     if interrupted:
         console.print(f"[warn]Stopped by user (Ctrl+C). Checked {done_out}/{total}. Saved for future check.[/warn]")
     return hits_out, custom_out

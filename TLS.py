@@ -2,9 +2,12 @@ import logging
 import json
 import os
 import re
+import secrets
+import string
 import threading
 import time
 from collections import OrderedDict
+from email.utils import formatdate
 
 import requests
 from flask import Flask, request, Response
@@ -13,31 +16,28 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 import pyfiglet
-from email.utils import formatdate
 
 console = Console()
 app = Flask(__name__)
-logging.getLogger('werkzeug').setLevel(logging.ERROR)
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 PORT = 8082
 AUTH_URL = "https://tusitio.com/api/check_license"
 
+SID_ALPHABET = string.ascii_uppercase + string.digits
+SID_LENGTH = 16
+
 # ============================================================================
 # LOGGING (apagado por defecto para producción; activa con TLS_LOG=1)
 # ============================================================================
-LOG_ENABLED         = os.getenv("TLS_LOG", "1") == "1"
-COOKIE_HEADER_ON    = os.getenv("TLS_COOKIE_HEADER", "1") == "1"
+LOG_ENABLED = os.getenv("TLS_LOG", "1") == "1"
+COOKIE_HEADER_ON = os.getenv("TLS_COOKIE_HEADER", "1") == "1"
 
 # ============================================================================
 # CONFIGURACIÓN DE SESIONES POR "SID"
 # ============================================================================
-# Cada SID (tls-virusnto-sid) representa una sesión aislada:
-#   - Su propia tls_client.Session (TLS resumption, keep-alive, fingerprint)
-#   - Su propio cookie jar
-#   - Su propio lock (serializa requests concurrentes del mismo SID)
-# Si un SID no recibe requests durante SESSION_TTL segundos, se borra.
-SESSION_TTL    = 60      # segundos de inactividad antes de expirar
-SWEEP_INTERVAL = 15      # cada cuánto barrer sesiones expiradas
+SESSION_TTL = 60      # segundos de inactividad antes de expirar
+SWEEP_INTERVAL = 15   # cada cuánto barrer sesiones expiradas
 
 # ============================================================================
 # IDENTIFICADORES SOPORTADOS
@@ -71,7 +71,6 @@ SUPPORTED_IDENTIFIERS = {
     "cloudscraper", "zalando",
 }
 
-# Profiles semánticos: nombre simple -> identificador tls_client
 PROFILES = {
     # Mobile
     "mobile_android":    "okhttp4_android_12",
@@ -95,9 +94,12 @@ DEFAULT_IDENTIFIER = "chrome_124"
 # ============================================================================
 # CACHE DE SESIONES POR SID (TTL 60s, thread-safe)
 # ============================================================================
-# sid -> {"session": Session, "lock": Lock, "last_used": float}
 session_cache = {}
 session_cache_lock = threading.Lock()
+
+
+def generate_sid(length: int = SID_LENGTH) -> str:
+    return "".join(secrets.choice(SID_ALPHABET) for _ in range(length))
 
 
 def print_banner():
@@ -107,9 +109,9 @@ def print_banner():
     panel = Panel(
         text,
         title="[bold white]Universal TLS Gateway v3.1[/bold white]",
-        subtitle="[green]Per-SID isolated sessions[/green]",
+        subtitle="[green]Per-SID isolated sessions (auto-SID enabled)[/green]",
         border_style="cyan",
-        expand=False
+        expand=False,
     )
     console.print(panel)
     console.print(f"[dim]Listening on port: {PORT}[/dim]")
@@ -132,40 +134,43 @@ def check_license(api_key):
 # RESOLUCIÓN DEL IDENTIFICADOR
 # ============================================================================
 def guess_identifier_from_ua(ua):
-    """Auto-detección desde User-Agent. Retorna None si no puede adivinar."""
     if not ua:
         return None
     u = ua.lower()
 
-    # Android (apps nativas usan okhttp)
     if "okhttp" in u or "android" in u:
         m = re.search(r"android (\d+)", u)
         if m:
             v = int(m.group(1))
-            if v >= 13: return "okhttp4_android_13"
-            if v >= 12: return "okhttp4_android_12"
-            if v >= 11: return "okhttp4_android_11"
-            if v >= 10: return "okhttp4_android_10"
-            if v >= 9:  return "okhttp4_android_9"
+            if v >= 13:
+                return "okhttp4_android_13"
+            if v >= 12:
+                return "okhttp4_android_12"
+            if v >= 11:
+                return "okhttp4_android_11"
+            if v >= 10:
+                return "okhttp4_android_10"
+            if v >= 9:
+                return "okhttp4_android_9"
         return "okhttp4_android_12"
 
-    # iOS / iPadOS (apps nativas)
     if any(k in u for k in ["cfnetwork", "darwin", "iphone", "ipad"]):
-        if "ipad" in u: return "safari_ipad_15_6"
+        if "ipad" in u:
+            return "safari_ipad_15_6"
         return "safari_ios_17_0"
 
-    # Chrome (desktop o mobile)
     m = re.search(r"chrome/(\d+)", u)
     if m:
         v = int(m.group(1))
-        for supported in (124, 123, 122, 121, 120, 119, 118, 117, 116, 115,
-                          114, 113, 112, 111, 110, 109, 108, 107, 106, 105,
-                          104, 103):
+        for supported in (
+            124, 123, 122, 121, 120, 119, 118, 117, 116, 115,
+            114, 113, 112, 111, 110, 109, 108, 107, 106, 105,
+            104, 103,
+        ):
             if v >= supported:
                 return f"chrome_{supported}"
         return "chrome_124"
 
-    # Firefox
     m = re.search(r"firefox/(\d+)", u)
     if m:
         v = int(m.group(1))
@@ -174,11 +179,9 @@ def guess_identifier_from_ua(ua):
                 return f"firefox_{supported}"
         return "firefox_120"
 
-    # Safari desktop
     if "safari/" in u and "version/" in u:
         return "safari_17_0"
 
-    # Opera
     if "opr/" in u or "opera" in u:
         return "opera_91"
 
@@ -186,13 +189,6 @@ def guess_identifier_from_ua(ua):
 
 
 def resolve_identifier(chid_header, user_agent):
-    """
-    Resuelve el identificador final:
-      1. Si chid_header es un profile conocido -> usa el profile
-      2. Si chid_header es un identificador válido -> úsalo
-      3. Si chid_header == 'auto' o está vacío -> auto-detecta desde UA
-      4. Fallback final: DEFAULT_IDENTIFIER
-    """
     if chid_header:
         raw = chid_header.strip()
         if raw in PROFILES:
@@ -220,21 +216,26 @@ def parse_proxy_string(proxy_str):
     if not proxy_str:
         return None
     proxy_str = proxy_str.strip()
+    if "://" in proxy_str:
+        return proxy_str
     # host:port:user:pass
     if proxy_str.count(":") == 3 and "@" not in proxy_str:
-        p = proxy_str.split(":")
-        return f"http://{p[2]}:{p[3]}@{p[0]}:{p[1]}"
+        host, port, user, pwd = proxy_str.split(":", 3)
+        return f"http://{user}:{pwd}@{host}:{port}"
     # host:port
-    if "http" not in proxy_str and "@" not in proxy_str and proxy_str.count(":") == 1:
-        return f"http://{proxy_str}"
-    # ya tiene scheme
-    if not proxy_str.startswith("http"):
-        return f"http://{proxy_str}"
-    return proxy_str
+    return f"http://{proxy_str}"
+
+
+def _apply_session_proxy(session, proxy_auth):
+    fmt = parse_proxy_string(proxy_auth)
+    if fmt:
+        session.proxies = {"http": fmt, "https": fmt}
+    else:
+        session.proxies = {}
+    return fmt
 
 
 def build_cookie_header(cookie):
-    """Reconstruye Set-Cookie con atributos. SIN Domain (SB usa 127.0.0.1)."""
     parts = [f"{cookie.name}={cookie.value}", f"Path={cookie.path or '/'}"]
     if cookie.secure:
         parts.append("Secure")
@@ -252,7 +253,6 @@ def build_cookie_header(cookie):
 
 
 def _create_session(identifier, proxy_auth, force_http1):
-    """Crea una tls_client.Session con fallback si el identifier no existe."""
     session = None
     try:
         session = tls_client.Session(
@@ -275,25 +275,19 @@ def _create_session(identifier, proxy_auth, force_http1):
         except Exception:
             session = tls_client.Session(client_identifier=DEFAULT_IDENTIFIER)
 
-    if proxy_auth:
-        fmt = parse_proxy_string(proxy_auth)
-        session.proxies = {"http": fmt, "https": fmt}
-
+    _apply_session_proxy(session, proxy_auth)
     return session
 
 
 def get_session(sid, identifier, proxy_auth, force_http1):
-    """
-    Devuelve (session, lock) para el SID.
-    - Si existe y no expiró: refresca last_used y lo devuelve.
-    - Si no existe o expiró: crea uno nuevo con SU PROPIO cookie jar.
-    """
     now = time.monotonic()
     with session_cache_lock:
         entry = session_cache.get(sid)
         if entry and (now - entry["last_used"]) < SESSION_TTL:
             entry["last_used"] = now
-            return entry["session"], entry["lock"]
+            sess = entry["session"]
+            _apply_session_proxy(sess, proxy_auth)
+            return sess, entry["lock"]
 
         session = _create_session(identifier, proxy_auth, force_http1)
         lock = threading.Lock()
@@ -306,7 +300,6 @@ def get_session(sid, identifier, proxy_auth, force_http1):
 
 
 def _session_sweeper():
-    """Borra sesiones inactivas cada SWEEP_INTERVAL segundos."""
     while True:
         time.sleep(SWEEP_INTERVAL)
         now = time.monotonic()
@@ -321,15 +314,15 @@ def _session_sweeper():
                 console.print(f"[dim]Sweeper removed {len(expired)} expired session(s)[/dim]")
 
 
-# Arrancar el sweeper (daemon: muere con el proceso)
 threading.Thread(target=_session_sweeper, daemon=True).start()
 
 
 def log_request_rich(method, target_url, status_code, browser_id, tag=""):
     if not LOG_ENABLED or method == "OPTIONS":
         return
-    style = "bold green" if 200 <= status_code < 300 else (
-        "bold yellow" if 300 <= status_code < 400 else "bold red"
+    style = (
+        "bold green" if 200 <= status_code < 300
+        else ("bold yellow" if 300 <= status_code < 400 else "bold red")
     )
     try:
         host = target_url.split("/")[2]
@@ -345,7 +338,7 @@ def log_request_rich(method, target_url, status_code, browser_id, tag=""):
 # ============================================================================
 # ENDPOINTS DE DIAGNÓSTICO
 # ============================================================================
-@app.route('/health', methods=['GET'])
+@app.route("/health", methods=["GET"])
 def health():
     now = time.monotonic()
     with session_cache_lock:
@@ -363,9 +356,8 @@ def health():
     }
 
 
-@app.route('/identifiers', methods=['GET'])
+@app.route("/identifiers", methods=["GET"])
 def list_identifiers():
-    """Lista identificadores soportados. Prueba cada uno en vivo."""
     live = []
     dead = []
     for ident in sorted(SUPPORTED_IDENTIFIERS):
@@ -382,9 +374,8 @@ def list_identifiers():
     }
 
 
-@app.route('/sessions', methods=['GET'])
+@app.route("/sessions", methods=["GET"])
 def list_sessions():
-    """Lista sesiones activas (SID + antigüedad). Útil para debugging."""
     now = time.monotonic()
     with session_cache_lock:
         data = [
@@ -402,52 +393,50 @@ def list_sessions():
 # ============================================================================
 # PROXY PRINCIPAL
 # ============================================================================
-@app.route('/', defaults={'path': ''},
-           methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'HEAD'])
-@app.route('/<path:path>',
-           methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH', 'HEAD'])
+@app.route("/", defaults={"path": ""},
+           methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"])
+@app.route("/<path:path>",
+           methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "HEAD"])
 def proxy_handler(path):
-    if request.method == 'OPTIONS':
-        return Response('', status=204)
+    if request.method == "OPTIONS":
+        return Response("", status=204)
 
     headers_incoming = request.headers
 
-    # user_api_key = headers_incoming.get('x-virusnto-key')
-    # if not check_license(user_api_key):
-    #     return Response("Invalid Key", status=401)
-
-    target_url = headers_incoming.get('tls-virusnto-url')
+    target_url = headers_incoming.get("tls-virusnto-url")
     if not target_url:
         return "Error: Missing tls-virusnto-url", 400
 
-    # SID: obligatorio. Identifica la sesión aislada.
-    sid = headers_incoming.get('tls-virusnto-sid')
-    if not sid:
-        return "Error: Missing tls-virusnto-sid", 400
-    sid = sid.strip()
+    # SID: si no viene o está vacío, se genera automáticamente (16 chars alfanuméricos).
+    sid_raw = headers_incoming.get("tls-virusnto-sid")
+    if sid_raw and sid_raw.strip():
+        sid = sid_raw.strip()
+        sid_tag = f"sid:{sid[:8]}"
+    else:
+        sid = generate_sid(SID_LENGTH)
+        sid_tag = f"auto-sid:{sid[:8]}"
 
-    method       = headers_incoming.get('tls-virusnto-method', request.method)
-    chid_header  = headers_incoming.get('tls-virusnto-chid')
-    proxy_auth   = headers_incoming.get('tls-virusnto-proxy')
-    h1_order_str = headers_incoming.get('tls-virusnto-h1order')
-    force_http1  = headers_incoming.get('tls-virusnto-force-http1') == "true"
-    no_redirects = headers_incoming.get('tls-virusnto-no-redirects', 'true') == "true"
-    user_agent   = headers_incoming.get('user-agent') or headers_incoming.get('User-Agent')
+    method = headers_incoming.get("tls-virusnto-method", request.method)
+    chid_header = headers_incoming.get("tls-virusnto-chid")
+    proxy_auth = headers_incoming.get("tls-virusnto-proxy")
+    h1_order_str = headers_incoming.get("tls-virusnto-h1order")
+    force_http1 = headers_incoming.get("tls-virusnto-force-http1") == "true"
+    no_redirects = headers_incoming.get("tls-virusnto-no-redirects", "true") == "true"
+    user_agent = headers_incoming.get("user-agent") or headers_incoming.get("User-Agent")
 
     identifier, tag = resolve_identifier(chid_header, user_agent)
 
     session, sess_lock = get_session(sid, identifier, proxy_auth, force_http1)
 
-    # Parsear headers y cookies
     req_headers = {}
     req_cookies = {}
     forbidden = {
-        'host', 'content-length', 'connection', 'accept-encoding',
-        'x-virusnto-key',
-        'tls-virusnto-url', 'tls-virusnto-method', 'tls-virusnto-chid',
-        'tls-virusnto-proxy', 'tls-virusnto-h1order',
-        'tls-virusnto-force-http1', 'tls-virusnto-no-redirects',
-        'tls-virusnto-sid',
+        "host", "content-length", "connection", "accept-encoding",
+        "x-virusnto-key",
+        "tls-virusnto-url", "tls-virusnto-method", "tls-virusnto-chid",
+        "tls-virusnto-proxy", "tls-virusnto-h1order",
+        "tls-virusnto-force-http1", "tls-virusnto-no-redirects",
+        "tls-virusnto-sid",
     }
 
     for k, v in headers_incoming.items():
@@ -460,7 +449,7 @@ def proxy_handler(path):
         elif k.lower() not in forbidden:
             req_headers[k] = v
 
-    # Reordenar headers según h1order (si se pidió)
+    # Garantiza que el header de respuesta refleje el SID usado/generado
     if h1_order_str:
         order = [h.strip().lower() for h in h1_order_str.split(",") if h.strip()]
         ordered = OrderedDict()
@@ -487,26 +476,26 @@ def proxy_handler(path):
         if body:
             kwargs["data"] = body
 
-        # Serializar por SID: tls_client.Session no es thread-safe.
         with sess_lock:
             response = session.execute_request(**kwargs)
 
+        proxy_flag = "proxy:ON" if (proxy_auth and proxy_auth.strip()) else "proxy:OFF"
         log_request_rich(
             method, target_url, response.status_code,
-            identifier, f"{tag} sid:{sid[:8]}"
+            identifier, f"{tag} {sid_tag} {proxy_flag}"
         )
 
         flask_resp = Response(response.content, status=response.status_code)
+        flask_resp.headers["tls-virusnto-sid"] = sid
 
         excluded = {
-            'content-encoding', 'content-length', 'transfer-encoding',
-            'connection', 'set-cookie'
+            "content-encoding", "content-length", "transfer-encoding",
+            "connection", "set-cookie",
         }
         for k, v in response.headers.items():
             if k.lower() not in excluded:
                 flask_resp.headers[k] = v
 
-        # Cookies completas
         sent_names = set()
         cookie_map = {}
 
@@ -530,13 +519,12 @@ def proxy_handler(path):
         return flask_resp
 
     except Exception as e:
-        # En caso de error, invalida la sesión del SID para que se recree
         with session_cache_lock:
             session_cache.pop(sid, None)
-        console.print(f"[bold red]ERROR[/bold red] [dim](sid:{sid[:8]})[/dim] {type(e).__name__}: {e}")
+        console.print(f"[bold red]ERROR[/bold red] [dim]({sid_tag})[/dim] {type(e).__name__}: {e}")
         return f"Proxy Error: {type(e).__name__}: {e}", 500
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     print_banner()
-    app.run(host='0.0.0.0', port=PORT, threaded=True)
+    app.run(host="0.0.0.0", port=PORT, threaded=True)

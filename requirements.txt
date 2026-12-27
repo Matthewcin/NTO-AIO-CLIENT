@@ -1,7 +1,8 @@
-requests
-flask
-tls-client
-rich
-pyfiglet
-prompt_toolkit
 certifi
+Flask
+prompt_toolkit
+pyfiglet
+requests
+rich
+tls-client
+psutil

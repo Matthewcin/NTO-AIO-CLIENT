@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from rich.align import Align
 from rich.console import Console
 from rich.panel import Panel
@@ -27,21 +29,35 @@ def clean_path_input(raw: str, fallback: str) -> str:
 
 
 def pause(msg: str = "Press Enter") -> None:
-    Prompt.ask(msg, default="", show_default=False)
+    try:
+        Prompt.ask(msg, default="", show_default=False)
+    except KeyboardInterrupt:
+        pass
 
 
 def render_dashboard(
     checkers: list[RemoteCheckerItem],
     last_sync: str,
     live_proxies: int,
+    active_combolist: str | None = None,
+    combolist_lines: int = 0,
+    loaded_combolists_count: int = 0,
 ) -> None:
     console.clear()
-    proxy_badge = "[ok]ON[/ok]" if live_proxies > 0 else "[muted]OFF[/muted]"
+    proxy_badge = "[ok]ON[/ok]" if live_proxies > 0 else "[warn]OFF[/warn]"
+    if active_combolist:
+        combo_name = Path(active_combolist).name
+        combo_badge = f"[ok]{combo_name}[/ok] ({combolist_lines})"
+    else:
+        combo_badge = "[muted]none[/muted]"
+
     console.print(
         Panel(
             Align.center(
                 f"[bold cyan]AIO CHECKER[/bold cyan]  •  "
                 f"Proxy: {proxy_badge} ({live_proxies})  •  "
+                f"Loaded: [info]{loaded_combolists_count}[/info]  •  "
+                f"Combo: {combo_badge}  •  "
                 f"Sync: [ok]{last_sync}[/ok]"
             ),
             border_style="bright_blue",
@@ -58,7 +74,8 @@ def render_dashboard(
     badges = {
         "online": "[ok]● online[/ok]",
         "degraded": "[warn]▲ degraded[/warn]",
-        "maintenance": "[warn]■ maint[/warn]",
+        "updated": "[warn]■ updated[/warn]",
+        "maintenance": "[warn]■ maintenance[/warn]",
         "broken": "[err]✖ broken[/err]",
     }
     for i, c in enumerate(checkers, start=1):
@@ -76,8 +93,9 @@ def render_dashboard(
 def ask_action() -> str:
     options = [
         ("r", "Run checker"),
+        ("w", "Load Combolist/s"),
         ("p", "Proxies"),
-        ("s", "Sync catalog"),
+        ("s", "Rescan Checkers"),
         ("u", "Change API URL"),
         ("q", "Quit"),
     ]
@@ -86,17 +104,22 @@ def ask_action() -> str:
 
         picked = choice(message="Select action", options=options)
         return str(picked).lower()
+    except KeyboardInterrupt:
+        return "q"
     except Exception:
         while True:
-            raw = Prompt.ask(
-                "[bold]Action[/bold] [muted](r/p/s/u/q)[/muted]",
-                default="r",
-                show_default=False,
-            )
+            try:
+                raw = Prompt.ask(
+                    "[bold]Action[/bold] [muted](r/w/p/s/u/q)[/muted]",
+                    default="r",
+                    show_default=False,
+                )
+            except KeyboardInterrupt:
+                return "q"
             val = raw.strip().lower()
-            if val in {"r", "p", "s", "u", "q"}:
+            if val in {"r", "w", "p", "s", "u", "q"}:
                 return val
-            console.print("[warn]Use r, p, s, u, or q.[/warn]")
+            console.print("[warn]Use r, w, p, s, u, or q.[/warn]")
 
 
 def ask_checker_index(checkers: list[RemoteCheckerItem]) -> int:
@@ -108,5 +131,10 @@ def ask_checker_index(checkers: list[RemoteCheckerItem]) -> int:
 
         picked = choice(message="Select checker", options=options)
         return int(picked) - 1
+    except KeyboardInterrupt:
+        return -1
     except Exception:
-        return IntPrompt.ask("Checker #", default=1) - 1
+        try:
+            return IntPrompt.ask("Checker #", default=1) - 1
+        except KeyboardInterrupt:
+            return -1

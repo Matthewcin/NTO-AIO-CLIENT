@@ -6,10 +6,10 @@ from pathlib import Path
 import time
 import urllib.request
 
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from proxy_checker import check_proxies
+from proxy_checker import check_proxies, normalize_proxy
 from ui_views import clean_path_input, console, pause
 
 
@@ -21,27 +21,18 @@ def ensure_file(path: Path) -> Path:
 
 
 def save_proxies_global(proxies_file: Path, proxies: list[str]) -> Path:
+    """Explicit export/save helper; never called automatically during load/check."""
     proxies_file.parent.mkdir(parents=True, exist_ok=True)
     cleaned = [p.strip() for p in proxies if p and p.strip()]
     proxies_file.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
     return proxies_file
 
 
-def _normalize_proxy_url(raw: str) -> str:
-    line = raw.strip()
-    if "://" in line:
-        return line
-    parts = line.split(":")
-    if len(parts) == 2:
-        return f"http://{parts[0]}:{parts[1]}"
-    if len(parts) == 4:
-        host, port, user, pwd = parts
-        return f"http://{user}:{pwd}@{host}:{port}"
-    return f"http://{line}"
-
-
 def _probe_single_proxy(raw: str, timeout: float = 5.0) -> dict | None:
-    proxy_url = _normalize_proxy_url(raw)
+    original = raw.strip()
+    proxy_url = normalize_proxy(original)
+    if not proxy_url:
+        return None
     handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
     opener = urllib.request.build_opener(handler)
     start = time.monotonic()
@@ -57,7 +48,7 @@ def _probe_single_proxy(raw: str, timeout: float = 5.0) -> dict | None:
                 country = payload.get("countryCode") or payload.get("country") or "??"
                 city = payload.get("city") or ""
                 loc = f"{country} ({city})" if city else str(country)
-                return {"raw": raw.strip(), "ms": latency_ms, "geo": loc}
+                return {"raw": original, "ms": latency_ms, "geo": loc}
     except Exception:
         pass
 
@@ -66,7 +57,7 @@ def _probe_single_proxy(raw: str, timeout: float = 5.0) -> dict | None:
         with opener.open("http://www.gstatic.com/generate_204", timeout=timeout) as resp:
             if resp.status in (200, 204):
                 latency_ms = int((time.monotonic() - start) * 1000)
-                return {"raw": raw.strip(), "ms": latency_ms, "geo": "N/A"}
+                return {"raw": original, "ms": latency_ms, "geo": "N/A"}
     except Exception:
         return None
     return None
@@ -90,9 +81,19 @@ def inspect_proxies(raw_list: list[str], workers: int = 16) -> list[dict]:
 def _read_proxy_lines(path: Path) -> list[str]:
     return [
         ln.strip()
-        for ln in path.read_text(encoding="utf-8").splitlines()
+        for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines()
         if ln.strip() and not ln.strip().startswith("#")
     ]
+
+
+def _filter_alive_raw(raw_list: list[str]) -> list[str]:
+    mapping = {
+        url: raw
+        for raw in raw_list
+        if (url := normalize_proxy(raw)) is not None
+    }
+    alive_urls = set(check_proxies(list(mapping.keys())))
+    return [raw for raw in raw_list if normalize_proxy(raw) in alive_urls]
 
 
 def handle_proxies_menu(
@@ -103,8 +104,27 @@ def handle_proxies_menu(
     default_path = str(Path(last_path)) if last_path else "configs/proxies.txt"
 
     while True:
+        console.print("[muted]Options: Enter/path = load/check  •  f = flush proxy list  •  b = back[/muted]")
         raw_answer = Prompt.ask("Proxies file", default=default_path)
-        used_default = raw_answer.strip() == ""
+        stripped = raw_answer.strip()
+        lower = stripped.lower()
+
+        if lower in {"b", "back"}:
+            return current_proxies, default_path
+
+        if lower in {"f", "flush", "flush proxy list"}:
+            console.print("[warn]Active proxy list flushed in memory.[/warn]")
+            target_file = Path(default_path) if default_path else global_proxies_file
+            if target_file is not None and target_file.exists():
+                if Confirm.ask(f"Also empty file {target_file} on disk?", default=False):
+                    save_proxies_global(target_file, [])
+                    console.print(f"[ok]Emptied {target_file}[/ok]")
+                else:
+                    console.print("[muted]File left untouched.[/muted]")
+            pause()
+            return [], default_path
+
+        used_default = stripped == ""
         path_input = clean_path_input(raw_answer, default_path)
         p_path = Path(path_input)
         existed_before = p_path.exists()
@@ -120,36 +140,40 @@ def handle_proxies_menu(
                 "[info]Add proxies inside that file or drag & drop a .txt file here (or type 'q' to cancel).[/info]"
             )
             retry = Prompt.ask("Drag a .txt file, press Enter to retry, or 'q' to cancel", default="").strip()
-            if retry.lower() in {"q", "quit", "cancel"}:
+            if retry.lower() in {"q", "quit", "cancel", "b", "back"}:
                 return current_proxies, str(p_path)
+            if retry.lower() in {"f", "flush", "flush proxy list"}:
+                return [], str(p_path)
             if retry:
                 default_path = clean_path_input(retry, default_path)
                 used_default = False
             continue
 
         if used_default:
-            alive = check_proxies(raw_list)
-            loaded = alive if alive else raw_list
-            save_proxies_global(p_path, loaded)
-            if global_proxies_file is not None and global_proxies_file.resolve() != p_path.resolve():
-                save_proxies_global(global_proxies_file, loaded)
-            console.print(f"[ok]Loaded {len(loaded)} proxies directly from {p_path.name}[/ok]")
+            alive_raw = _filter_alive_raw(raw_list)
+            loaded = alive_raw if alive_raw else raw_list
+            console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name} (file untouched)[/ok]")
             pause()
             return loaded, str(p_path)
 
         mode = Prompt.ask(
-            "[bold]Mode[/bold] [muted](l=load, c=check)[/muted]",
+            "[bold]Mode[/bold] [muted](l=load, c=check, f=flush, b=back)[/muted]",
             default="c",
             show_default=False,
         ).strip().lower()
 
+        if mode in {"b", "back"}:
+            return current_proxies, str(p_path)
+
+        if mode in {"f", "flush"}:
+            if Confirm.ask(f"Also empty file {p_path} on disk?", default=False):
+                save_proxies_global(p_path, [])
+            return [], str(p_path)
+
         if mode == "l":
-            alive = check_proxies(raw_list)
-            loaded = alive if alive else raw_list
-            save_proxies_global(p_path, loaded)
-            if global_proxies_file is not None and global_proxies_file.resolve() != p_path.resolve():
-                save_proxies_global(global_proxies_file, loaded)
-            console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name}[/ok]")
+            alive_raw = _filter_alive_raw(raw_list)
+            loaded = alive_raw if alive_raw else raw_list
+            console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name} (file untouched)[/ok]")
             pause()
             return loaded, str(p_path)
 
@@ -166,8 +190,5 @@ def handle_proxies_menu(
         console.print(f"[ok]Alive: {len(details)}/{len(raw_list)}[/ok]")
         pause()
 
-        alive_list = [row["raw"] for row in details]
-        save_proxies_global(p_path, alive_list)
-        if global_proxies_file is not None and global_proxies_file.resolve() != p_path.resolve():
-            save_proxies_global(global_proxies_file, alive_list)
-        return alive_list, str(p_path)
+        alive_raw = [row["raw"] for row in details]
+        return alive_raw, str(p_path)

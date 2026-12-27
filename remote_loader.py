@@ -4,11 +4,18 @@ from dataclasses import dataclass
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import ssl
 import sys
 import tempfile
 import urllib.parse
 import urllib.request
+
+try:
+    import certifi
+except Exception:
+    certifi = None
 
 
 @dataclass
@@ -24,12 +31,36 @@ class RemoteCheckerItem:
     sha256: str | None = None
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    candidates = [
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("REQUESTS_CA_BUNDLE"),
+    ]
+    if certifi is not None:
+        try:
+            candidates.append(certifi.where())
+        except Exception:
+            pass
+    if getattr(sys, "_MEIPASS", None):
+        meipass_cert = Path(sys._MEIPASS) / "certifi" / "cacert.pem"
+        candidates.append(str(meipass_cert))
+
+    for cafile in candidates:
+        if cafile and os.path.exists(cafile):
+            return ssl.create_default_context(cafile=cafile)
+    return ssl.create_default_context()
+
+
 def _http_get_bytes(url: str, token: str = "", timeout: float = 25.0) -> bytes:
     headers = {"Accept": "application/json, text/plain, */*"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=_build_ssl_context()),
+    )
+    with opener.open(req, timeout=timeout) as resp:
         return resp.read()
 
 
