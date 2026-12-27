@@ -157,11 +157,41 @@ def _cleanup_empty_checker_config_dir(cfg_dir: Path) -> None:
         pass
 
 
+def _maybe_run_auto_update() -> None:
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        from rich.progress import Progress
+        from updater import check_for_update, download_update, launch_swap_and_exit
+
+        with console.status("[info]Checking for updates...[/info]"):
+            upd = check_for_update()
+        if upd is None:
+            return
+        console.print(f"[ok]Update available:[/ok] v{upd.version}")
+        if upd.notes:
+            console.print(f"[dim]{upd.notes}[/dim]")
+        if not Confirm.ask("Download and install now?", default=True):
+            return
+        with Progress() as progress:
+            progress.add_task("Downloading update...", total=None)
+            staged = download_update(upd, RUNTIME_DIR)
+        console.print("[info]Restarting to apply update...[/info]")
+        launch_swap_and_exit(staged)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        console.print(f"[warn]Update check skipped:[/warn] {type(exc).__name__}: {exc}")
+
+
 def run_aio() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     ensure_combolist_dir(COMBOLIST_DIR)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     ensure_file(DEFAULT_PROXIES_FILE)
+
+    _maybe_run_auto_update()
+
     seen = SeenNotices(STATE_FILE)
     settings = load_settings(
         SETTINGS_FILE,
