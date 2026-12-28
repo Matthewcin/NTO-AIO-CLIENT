@@ -17,7 +17,7 @@ try:
 except Exception:
     certifi = None
 
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.2.0"
 
 MANIFEST_URLS = {
     "windows": "https://github.com/Matthewcin/NTO-AIO-CLIENT/releases/latest/download/latest.json",

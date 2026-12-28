@@ -79,10 +79,13 @@ def render_dashboard(
         "broken": "[err]✖ broken[/err]",
     }
     for i, c in enumerate(checkers, start=1):
+        is_local = bool(getattr(c, "is_local", False))
+        name_cell = f"[bold yellow]{c.name}[/bold yellow]" if is_local else c.name
+        ver_cell = f"[warn]{c.version}[/warn]" if is_local else c.version
         table.add_row(
             str(i),
-            c.name,
-            c.version,
+            name_cell,
+            ver_cell,
             badges.get(c.status, c.status),
             "[ok]ON[/ok]" if c.tls_enabled else "[muted]OFF[/muted]",
             c.updated_at,

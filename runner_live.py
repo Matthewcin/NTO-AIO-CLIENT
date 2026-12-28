@@ -23,6 +23,53 @@ from ui_views import console
 REFRESH_INTERVAL_SECONDS = 30.0
 
 
+class ProxyPool:
+    def __init__(self, proxies: list[str] | None, ban_ttl: float = 180.0) -> None:
+        self._proxies = [p.strip() for p in (proxies or []) if p and p.strip()]
+        self._ban_ttl = float(ban_ttl)
+        self._lock = threading.Lock()
+        self._idx = 0
+        self._banned_until: dict[str, float] = {}
+        self._dead_for_run: set[str] = set()
+
+    def size(self) -> int:
+        return len(self._proxies)
+
+    def acquire(self, exclude: set[str] | None = None) -> str | None:
+        with self._lock:
+            if not self._proxies:
+                return None
+            now = time.monotonic()
+            excluded = exclude or set()
+            total = len(self._proxies)
+
+            for _ in range(total):
+                proxy = self._proxies[self._idx % total]
+                self._idx += 1
+                if proxy in self._dead_for_run or proxy in excluded:
+                    continue
+                if self._banned_until.get(proxy, 0.0) <= now:
+                    self._banned_until.pop(proxy, None)
+                    return proxy
+
+            candidates = [
+                p for p in self._proxies if p not in self._dead_for_run and p not in excluded
+            ]
+            if candidates:
+                return min(candidates, key=lambda p: self._banned_until.get(p, 0.0))
+
+            return self._proxies[0]
+
+    def penalize_429(self, proxy: str | None, *, permanent_for_run: bool = True) -> None:
+        if not proxy:
+            return
+        with self._lock:
+            if permanent_for_run:
+                self._dead_for_run.add(proxy)
+            else:
+                self._banned_until[proxy] = time.monotonic() + self._ban_ttl
+
+
 def _clear_screen() -> None:
     try:
         console.clear()
@@ -145,6 +192,7 @@ def _build_context(
     debug: bool,
     timeout: int,
     trace_cb: Any,
+    proxy_pool: ProxyPool | None = None,
 ) -> Any:
     if ctx_cls is None:
         return None
@@ -162,6 +210,8 @@ def _build_context(
             kwargs["timeout"] = timeout
         if "trace_cb" in params:
             kwargs["trace_cb"] = trace_cb
+        if "proxy_pool" in params:
+            kwargs["proxy_pool"] = proxy_pool
         ctx = ctx_cls(**kwargs)
     except Exception:
         try:
@@ -171,6 +221,11 @@ def _build_context(
     if getattr(ctx, "trace_cb", None) is None and trace_cb is not None:
         try:
             setattr(ctx, "trace_cb", trace_cb)
+        except Exception:
+            pass
+    if proxy_pool is not None and hasattr(ctx, "proxy_pool"):
+        try:
+            setattr(ctx, "proxy_pool", proxy_pool)
         except Exception:
             pass
     return ctx
@@ -299,6 +354,7 @@ def run_checker_live(
     in_flight_meta: dict[int, tuple[float, str]] = {}
     events: list[tuple[str, str, str]] = []
     proxy_enabled = len(proxies) > 0
+    proxy_pool = ProxyPool(proxies) if (proxy_enabled and not debug) else None
     cancel_ev = threading.Event()
     interrupted = False
     last_ckpt_ts = 0.0
@@ -506,7 +562,13 @@ def run_checker_live(
         if cancel_ev.is_set():
             return
         t0 = time.monotonic()
-        proxy = proxies[idx % len(proxies)] if proxy_enabled else None
+        if proxy_pool is not None:
+            proxy = proxy_pool.acquire()
+        elif proxy_enabled:
+            proxy = proxies[idx % len(proxies)]
+        else:
+            proxy = None
+
         ctx = _build_context(
             ctx_cls=ctx_cls,
             proxy=proxy,
@@ -514,6 +576,7 @@ def run_checker_live(
             debug=debug,
             timeout=timeout,
             trace_cb=make_trace_cb(idx, line),
+            proxy_pool=proxy_pool,
         )
 
         with lock:

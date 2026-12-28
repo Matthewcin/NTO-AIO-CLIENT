@@ -29,6 +29,8 @@ class RemoteCheckerItem:
     updated_at: str = ""
     notice: dict | None = None
     sha256: str | None = None
+    is_local: bool = False
+    local_path: str | None = None
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -64,7 +66,9 @@ def _http_get_bytes(url: str, token: str = "", timeout: float = 25.0) -> bytes:
         return resp.read()
 
 
-def fetch_catalog(base_url: str, token: str = "") -> tuple[list[dict], list[RemoteCheckerItem]]:
+def fetch_catalog(
+    base_url: str, token: str = ""
+) -> tuple[list[dict], list[RemoteCheckerItem]]:
     base = base_url.rstrip("/")
     index_url = base if base.endswith(".json") else f"{base}/index.json"
     raw = _http_get_bytes(index_url, token=token)
@@ -100,6 +104,8 @@ def fetch_catalog(base_url: str, token: str = "") -> tuple[list[dict], list[Remo
                 updated_at=str(row.get("updated_at") or ""),
                 notice=row.get("notice") if isinstance(row.get("notice"), dict) else None,
                 sha256=str(row["sha256"]).strip().lower() if row.get("sha256") else None,
+                is_local=False,
+                local_path=None,
             )
         )
 
@@ -107,6 +113,20 @@ def fetch_catalog(base_url: str, token: str = "") -> tuple[list[dict], list[Remo
 
 
 def load_checker_from_raw(item: RemoteCheckerItem, token: str = ""):
+    if item.is_local and item.local_path:
+        local_file = Path(item.local_path)
+        if not local_file.exists():
+            raise FileNotFoundError(f"Local checker not found: {local_file}")
+        safe_stem = local_file.stem.replace("-", "_").replace(".", "_")
+        mod_name = f"local_checker_{safe_stem}"
+        spec = importlib.util.spec_from_file_location(mod_name, str(local_file))
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load spec for {local_file.name}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+        return module
+
     source_bytes = _http_get_bytes(item.raw_url, token=token)
     if item.sha256:
         digest = hashlib.sha256(source_bytes).hexdigest().lower()

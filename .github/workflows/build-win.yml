@@ -36,7 +36,7 @@ jobs:
             $iconArgs = @("--icon", ".\Corona.ico")
           }
           pyinstaller --onefile --clean --noconfirm `
-            --name "VirusNTO - All In One Checker" `
+            --name "VirusAIO" `
             @iconArgs `
             --collect-all tls_client `
             --collect-all pyfiglet `
@@ -52,6 +52,7 @@ jobs:
             --hidden-import psutil `
             --hidden-import updater `
             --hidden-import hw_advisor `
+            --hidden-import local_loader `
             --hidden-import combolist_menu `
             --hidden-import settings_store `
             --hidden-import ui_views `
@@ -66,33 +67,49 @@ jobs:
 
       - name: Generate manifest and SHA-256 checksum
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $exe = "dist\VirusNTO - All In One Checker.exe"
+          $exe = "dist\VirusAIO.exe"
           $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  VirusNTO - All In One Checker.exe" | Out-File -FilePath "dist\win_sha256.txt" -Encoding ascii
+          "$hash  VirusAIO.exe" | Out-File -FilePath "dist\win_sha256.txt" -Encoding ascii
 
           $tag = "${{ github.ref_name }}"
           if (-not $tag.StartsWith("v")) { $tag = "v0.0.0-dev" }
           $ver = $tag.TrimStart("v")
-          $encodedName = "VirusNTO%20-%20All%20In%20One%20Checker.exe"
-          $assetUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/$encodedName"
+          $assetUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/VirusAIO.exe"
+          $existingManifestUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/latest.json"
 
           $manifest = @{
             version = $ver
-            notes   = "Automated Windows release $tag"
-            windows = @{
-              url    = $assetUrl
-              sha256 = $hash
+            notes   = "Automated release $tag"
+          }
+
+          try {
+            $resp = Invoke-RestMethod -Uri $existingManifestUrl -ErrorAction Stop
+            if ($resp.macos) {
+              $manifest["macos"] = @{
+                url    = [string]$resp.macos.url
+                sha256 = [string]$resp.macos.sha256
+              }
             }
-          } | ConvertTo-Json -Depth 4
-          $manifest | Out-File -FilePath "dist\latest.json" -Encoding utf8
+          } catch {
+            Write-Host "No existing latest.json found for $tag, creating new one."
+          }
+
+          $manifest["windows"] = @{
+            url    = $assetUrl
+            sha256 = $hash
+          }
+
+          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist\latest.json" -Encoding utf8
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: VirusAIO-windows
           path: |
-            dist/VirusNTO - All In One Checker.exe
+            dist/VirusAIO.exe
             dist/win_sha256.txt
             dist/latest.json
 
@@ -101,5 +118,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/VirusNTO - All In One Checker.exe
+            dist/VirusAIO.exe
             dist/latest.json

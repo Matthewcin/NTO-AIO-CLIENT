@@ -22,6 +22,7 @@ from hw_advisor import (
     recommend_threads,
     render_thread_advice_panel,
 )
+from local_loader import discover_local_checkers, ensure_local_checkers_dir
 from notices_store import (
     SeenNotices,
     fetch_warnings,
@@ -37,7 +38,14 @@ from runner_live import pick_default_file, prepare_checker_dirs, run_checker_liv
 from settings_store import load_settings, save_settings
 from svb_logger import SvbDebuggerLog, ask_svb_combo, ask_threads_or_svb
 from tls_manager import ensure_tls_gateway, stop_tls_gateway
-from ui_views import ask_action, ask_checker_index, clean_path_input, console, pause, render_dashboard
+from ui_views import (
+    ask_action,
+    ask_checker_index,
+    clean_path_input,
+    console,
+    pause,
+    render_dashboard,
+)
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -46,6 +54,7 @@ else:
 
 CONFIG_DIR = BASE_DIR / "configs"
 COMBOLIST_DIR = BASE_DIR / "combolist"
+CHECKERS_DIR = BASE_DIR / "checkers"
 RUNTIME_DIR = Path(tempfile.gettempdir()) / "virusnto_aio_runtime"
 STATE_FILE = RUNTIME_DIR / "state.json"
 CACHE_FILE = RUNTIME_DIR / "last_index.json"
@@ -98,6 +107,21 @@ def _sort_checkers(items: list) -> list:
             str(getattr(it, "filename", "")).strip().lower(),
         ),
     )
+
+
+def _merge_checkers(remote_items: list, local_items: list) -> list:
+    local_by_file = {
+        str(getattr(it, "filename", "")).strip().lower(): it
+        for it in (local_items or [])
+    }
+    merged = []
+    for it in (remote_items or []):
+        fname = str(getattr(it, "filename", "")).strip().lower()
+        if fname in local_by_file:
+            continue
+        merged.append(it)
+    merged.extend(local_items or [])
+    return _sort_checkers(merged)
 
 
 def _read_lines_clean(path: Path) -> list[str]:
@@ -187,6 +211,7 @@ def _maybe_run_auto_update() -> None:
 def run_aio() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     ensure_combolist_dir(COMBOLIST_DIR)
+    ensure_local_checkers_dir(CHECKERS_DIR)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     ensure_file(DEFAULT_PROXIES_FILE)
 
@@ -204,13 +229,16 @@ def run_aio() -> None:
     if "_MEI" in str(last_proxies) and not Path(last_proxies).exists():
         last_proxies = str(DEFAULT_PROXIES_FILE)
     last_threads = settings["last_threads"]
-    loaded_combolists: list[str] = normalize_loaded_combolists(settings.get("loaded_combolists"))
+    loaded_combolists: list[str] = normalize_loaded_combolists(
+        settings.get("loaded_combolists")
+    )
 
-    notices, checkers = load_cache(CACHE_FILE, base_url)
-    checkers = _sort_checkers(checkers)
+    notices, remote_checkers = load_cache(CACHE_FILE, base_url)
+    local_checkers = discover_local_checkers(CHECKERS_DIR)
+    checkers = _merge_checkers(remote_checkers, local_checkers)
     proxies: list[str] = _load_global_proxies(last_proxies)
     active_combolist: str | None = None
-    last_sync = "cached" if checkers else "pending"
+    last_sync = "cached" if remote_checkers else ("local" if local_checkers else "pending")
     tls_proc: subprocess.Popen | None = None
 
     def persist_settings() -> None:
@@ -223,12 +251,13 @@ def run_aio() -> None:
         )
 
     def sync() -> None:
-        nonlocal notices, checkers, last_sync
+        nonlocal notices, remote_checkers, checkers, last_sync
         with console.status("[info]Syncing catalog...[/info]"):
-            notices, checkers = fetch_catalog(base_url, "")
-            checkers = _sort_checkers(checkers)
+            notices, remote_checkers = fetch_catalog(base_url, "")
+            local_now = discover_local_checkers(CHECKERS_DIR)
+            checkers = _merge_checkers(remote_checkers, local_now)
             last_sync = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-        save_cache(CACHE_FILE, notices, checkers)
+        save_cache(CACHE_FILE, notices, remote_checkers)
         for n in notices:
             seen.show_once(n, "global")
         try:
@@ -246,12 +275,14 @@ def run_aio() -> None:
         return
     except Exception as exc:
         console.print(f"[warn]Sync warning:[/warn] {exc}")
+        checkers = _merge_checkers(remote_checkers, discover_local_checkers(CHECKERS_DIR))
         if checkers:
-            pause("Loaded cache. Press Enter")
+            pause("Loaded cache/local. Press Enter")
 
     try:
         while True:
             _clear_screen()
+            checkers = _merge_checkers(remote_checkers, discover_local_checkers(CHECKERS_DIR))
             combo_lines = 0
             if active_combolist and Path(active_combolist).exists():
                 combo_lines = count_combolist_lines(Path(active_combolist))
@@ -291,7 +322,9 @@ def run_aio() -> None:
                 continue
             if action == "u":
                 try:
-                    new_url = Prompt.ask("API URL (or 'b' to go back)", default=base_url).strip()
+                    new_url = Prompt.ask(
+                        "API URL (or 'b' to go back)", default=base_url
+                    ).strip()
                 except KeyboardInterrupt:
                     continue
                 if _is_back_token(new_url):
@@ -337,19 +370,22 @@ def run_aio() -> None:
                 continue
 
             item = checkers[idx]
-            seen.show_once(item.notice, item.filename)
+            if not getattr(item, "is_local", False):
+                seen.show_once(item.notice, item.filename)
 
             try:
                 with console.status(f"[info]Loading {item.filename}...[/info]"):
                     mod = load_checker_from_raw(item, "")
             except Exception as exc:
-                console.print(f"[err]Load failed:[/err] {type(exc).__name__}")
+                console.print(f"[err]Load failed:[/err] {type(exc).__name__}: {exc}")
                 pause()
                 continue
 
             check_fn = getattr(mod, "check_one", None)
             if not callable(check_fn):
-                console.print(f"[err]{item.filename} is missing check_one(item, ctx).[/err]")
+                console.print(
+                    f"[err]{item.filename} is missing check_one(item, ctx).[/err]"
+                )
                 pause()
                 continue
 
@@ -394,7 +430,9 @@ def run_aio() -> None:
             else:
                 need_proxies = (proxy_mode == "on") or (tls_active and len(proxies) < 1)
                 if need_proxies and len(proxies) < 1:
-                    default_proxy_file = pick_default_file(CONFIG_DIR, CONFIG_DIR, "proxies.txt")
+                    default_proxy_file = pick_default_file(
+                        CONFIG_DIR, CONFIG_DIR, "proxies.txt"
+                    )
                     raw_local = (
                         _read_lines_clean(Path(default_proxy_file))
                         if Path(default_proxy_file).exists()
@@ -423,7 +461,9 @@ def run_aio() -> None:
                     except KeyboardInterrupt:
                         continue
                     if len(proxies) < 1:
-                        console.print("[err]Cancelled: at least 1 proxy is required.[/err]")
+                        console.print(
+                            "[err]Cancelled: at least 1 proxy is required.[/err]"
+                        )
                         pause()
                         continue
                 run_proxies = list(proxies)
@@ -458,10 +498,11 @@ def run_aio() -> None:
                         dbg.parsed("TLS_GATEWAY", "UP")
                     except Exception as exc:
                         dbg.parsed("TLS_GATEWAY_ERROR", f"{type(exc).__name__}: {exc}")
-                        report = dbg.finalize("error", f"TLS gateway failed: {exc}")
+                        err_detail = f"TLS gateway failed: {exc}"
+                        dbg.finalize("error", err_detail)
                         out_file = dbg.save(log_dir / "svb_debugger.log")
                         console.print(f"[err]TLS gateway failed:[/err] {exc}")
-                        console.print(report, highlight=False, markup=False)
+                        console.print(dbg.render_colored())
                         console.print(f"[ok]Saved:[/ok] {out_file}")
                         pause()
                         continue
@@ -491,9 +532,9 @@ def run_aio() -> None:
                 if len(dbg.chunks) <= 3:
                     dbg.parsed("Detail", detail)
 
-                report = dbg.finalize(status, detail)
+                dbg.finalize(status, detail)
                 out_file = dbg.save(log_dir / "svb_debugger.log")
-                console.print(report, highlight=False, markup=False)
+                console.print(dbg.render_colored())
                 console.print(f"[ok]Saved:[/ok] {out_file}")
                 pause("Press Enter to return")
                 continue
@@ -521,12 +562,16 @@ def run_aio() -> None:
                     console.print(f"[warn]Selected combolist is empty:[/warn] {combo_path}")
                     pause()
                     continue
-                console.print(f"[info]Using combolist:[/info] {combo_path.name} ({len(lines)} lines)")
+                console.print(
+                    f"[info]Using combolist:[/info] {combo_path.name} ({len(lines)} lines)"
+                )
             else:
                 combo_path = Path(pick_default_file(CONFIG_DIR, CONFIG_DIR, "combo.txt"))
                 while True:
                     try:
-                        raw_combo = Prompt.ask("Combo file (or 'b' to go back)", default=str(combo_path))
+                        raw_combo = Prompt.ask(
+                            "Combo file (or 'b' to go back)", default=str(combo_path)
+                        )
                     except KeyboardInterrupt:
                         go_back = True
                         break

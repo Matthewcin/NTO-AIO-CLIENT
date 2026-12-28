@@ -1,0 +1,8 @@
+{
+  "version": "5.2.0",
+  "notes": "Proxy Rotation + turn off 429 proxies, 001 clean and modern debug + local checkers.",
+  "windows": {
+    "url": "https://github.com/Matthewcin/NTO-AIO-CLIENT/releases/download/v5.2.0/VirusAIO.exe",
+    "sha256": "68b74687779c0253d042ec2bd2874a12892f2c4890655b3c4062e43a32f6c21e"
+  }
+}
