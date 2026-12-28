@@ -9,7 +9,7 @@ import urllib.request
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from proxy_checker import check_proxies, normalize_proxy
+from proxy_checker import normalize_proxy
 from ui_views import clean_path_input, console, pause
 
 
@@ -86,16 +86,6 @@ def _read_proxy_lines(path: Path) -> list[str]:
     ]
 
 
-def _filter_alive_raw(raw_list: list[str]) -> list[str]:
-    mapping = {
-        url: raw
-        for raw in raw_list
-        if (url := normalize_proxy(raw)) is not None
-    }
-    alive_urls = set(check_proxies(list(mapping.keys())))
-    return [raw for raw in raw_list if normalize_proxy(raw) in alive_urls]
-
-
 def handle_proxies_menu(
     current_proxies: list[str],
     last_path: str,
@@ -149,12 +139,12 @@ def handle_proxies_menu(
                 used_default = False
             continue
 
+        cleaned_list = [ln.strip() for ln in raw_list if ln.strip()]
+
         if used_default:
-            alive_raw = _filter_alive_raw(raw_list)
-            loaded = alive_raw if alive_raw else raw_list
-            console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name} (file untouched)[/ok]")
+            console.print(f"[ok]Loaded {len(cleaned_list)} proxies from {p_path.name} (file untouched)[/ok]")
             pause()
-            return loaded, str(p_path)
+            return cleaned_list, str(p_path)
 
         mode = Prompt.ask(
             "[bold]Mode[/bold] [muted](l=load, c=check, f=flush, b=back)[/muted]",
@@ -171,11 +161,9 @@ def handle_proxies_menu(
             return [], str(p_path)
 
         if mode == "l":
-            alive_raw = _filter_alive_raw(raw_list)
-            loaded = alive_raw if alive_raw else raw_list
-            console.print(f"[ok]Loaded {len(loaded)} proxies from {p_path.name} (file untouched)[/ok]")
+            console.print(f"[ok]Loaded {len(cleaned_list)} proxies from {p_path.name} (file untouched)[/ok]")
             pause()
-            return loaded, str(p_path)
+            return cleaned_list, str(p_path)
 
         with console.status("[info]Checking proxies (latency & geo)...[/info]"):
             details = inspect_proxies(raw_list)
